@@ -8302,7 +8302,13 @@ cache is answered compile-required on both.
   the shader (Indirect command buffers, below). A direct draw normally uses fixed-function
   vertex input, with the vertex descriptor's formats, offsets, strides and steps in the
   `VkPipeline`'s vertex input state. The shader fetches an attribute that needs a different
-  layout from the buffer's device address. Of Metal's vertex descriptor:
+  layout from the buffer's device address. On a device without unified memory (Vulkan's device
+  type, as `Device::has_unified_memory` answers) the shader fetches every attribute so
+  (`DeviceProfile::pulls_vertex_attributes`): a Shared or imported vertex buffer there is system
+  memory, which fixed-function vertex input reads across the bus far slower than the shader's
+  loads (on an RTX 4060 Laptop GPU, 2.26 us a draw of five attributes against 0.53 us). A fetched
+  attribute is checked against its buffer and reads zero past its end, so such a buffer bound at
+  an offset past its length is not refused. Of Metal's vertex descriptor:
   - formats: each maps to the Vulkan format of its layout and conversion, taken where the
     device's format query reports `VERTEX_BUFFER` for it: an 8- or 16-bit integer format read
     into a `float` attribute in its `USCALED` or `SSCALED` form, an unnormalized signed-integer
@@ -9714,8 +9720,8 @@ cache is answered compile-required on both.
   rendering's end and its new beginning. Each such end and new beginning inside one encoder counts
   in `Metrics::rendering_interrupts`. Fences record nothing, as in a compute encoder.
 - Refused, as Metal's validation stops them: a draw with no pipeline state
-  (`Refusal::NoPipeline`), a vertex buffer the vertex descriptor reads that is not bound
-  (`Refusal::NoBufferAtIndex`) or bound at an offset past its length
+  (`Refusal::NoPipeline`), a vertex buffer the vertex descriptor reads in fixed function that
+  is not bound (`Refusal::NoBufferAtIndex`) or bound at an offset past its length
   (`Refusal::VertexBufferOffset`), an index offset that is not a multiple of the index size or
   indices past the buffer (`Refusal::IndexBufferOffset`), a viewport field NaN or infinite but its
   origin's x (`Refusal::ViewportNotFinite`), and a stencil test in a pass without a stencil

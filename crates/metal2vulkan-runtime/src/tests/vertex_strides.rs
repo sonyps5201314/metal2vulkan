@@ -3,7 +3,9 @@
 //! (`setVertexBuffer:offset:attributeStride:atIndex:` and its forms), through fixed-function vertex
 //! input and through the shader's fetch of a state made for indirect command buffers, as an Apple
 //! M3 Max draws it (the conformance crate's `vertex-stride-*` recordings). At a stride vertex input
-//! does not fetch at, a draw goes through the content's pulled twin.
+//! does not fetch at, a draw goes through the content's pulled twin. A device whose profile
+//! pulls every attribute (`DeviceProfile::pulls_vertex_attributes`: one without unified memory)
+//! fetches it in the shader for both states.
 //! A static layout outside the device's offset, stride or alignment limits reads the same
 //! attribute in the shader, even for direct draws. So does an integer input read as a float
 //! when its scaled format is unavailable, and one of a 32-bit format, which has none.
@@ -291,7 +293,8 @@ mod on_device {
     /// offset 4 by `set_vertex_buffer_offset_with_attribute_stride`, 8 by
     /// `set_vertex_bytes_with_attribute_stride`, and 0. Every vertex of every draw writes the
     /// element its stride reaches, `(0x10 + (offset + v · stride) / 4, v)`, through fixed-function
-    /// vertex input and through a state made for indirect command buffers alike.
+    /// vertex input and through a state made for indirect command buffers alike (in the shader for
+    /// both on a device whose profile pulls every attribute).
     #[test]
     fn every_device_draws_each_vertex_at_the_stride_its_bind_set() {
         let library = library(&engine_dir().join("icb_render_stride_template.ll"));
@@ -306,6 +309,7 @@ mod on_device {
             assert_eq!(want.len() as u64, (at as u64 + 1) * SEGMENT / 4);
         }
         each_device(|name, _, device| {
+            let pulls = device.core().translator.profile().pulls_vertex_attributes();
             for pulled in [false, true] {
                 let label = format!("{name}, pulled {pulled}");
                 let mut buffers = Buffers::new(&device);
@@ -341,7 +345,7 @@ mod on_device {
                     ok(&label, attribute_stride(e, 0));
                     draw(e, 4);
                 });
-                assert_eq!(in_shader, pulled, "{label}");
+                assert_eq!(in_shader, pulled || pulls, "{label}");
                 let got = first_words(&out, want.len());
                 assert_eq!(got, want, "{label}: each vertex's element and id");
             }
@@ -354,7 +358,9 @@ mod on_device {
     /// Each vertex reads the four bytes its stride reaches, zeros past the buffer, as an Apple M3
     /// Max does (`vertex-stride-buffers-misaligned`, `vertex-stride-buffers-static`), and draws at
     /// 8 before, between and after them read theirs. One content that fetches in the shader
-    /// serves them all.
+    /// serves them all: the state's pulled twin, or, on a device whose profile pulls every
+    /// attribute, the state's own content, which has no vertex input to take a stride and so
+    /// makes no twin.
     #[test]
     fn every_device_draws_at_strides_vertex_input_does_not_fetch_at() {
         let library = library(&engine_dir().join("icb_render_stride_template.ll"));
@@ -407,7 +413,12 @@ mod on_device {
             let got = first_words(&out, want.len());
             assert_eq!(got, want, "{name}: each vertex's element and id");
             let made = device.counters().metrics().pulled_twins - before;
-            assert_eq!(made, 1, "{name}: one pulled twin for every such draw");
+            let pulls = device.core().translator.profile().pulls_vertex_attributes();
+            let twins = u64::from(!pulls);
+            assert_eq!(
+                made, twins,
+                "{name}: one pulled twin for every such draw, pulls {pulls}"
+            );
             println!("{name}: each vertex at a stride vertex input does not fetch at");
         });
     }
@@ -415,7 +426,9 @@ mod on_device {
     /// Bind offsets that are no multiple of the attribute's component size: a draw fetches from
     /// the multiple below, as an Apple M3 Max does (`vertex-offset-misaligned`), whether the offset
     /// comes with the buffer or alone, at a layout's own stride and at the bind's. Vulkan's vertex
-    /// input fetches at no other address (`VUID-vkCmdDraw-format-10389`).
+    /// input fetches at no other address (`VUID-vkCmdDraw-format-10389`). A device whose profile
+    /// pulls every attribute fetches in the shader, which reads the bytes at the offset itself, as
+    /// the README says of such a fetch.
     #[test]
     fn every_device_rounds_a_vertex_bind_s_offset_down_to_the_component() {
         let library = library(&engine_dir().join("icb_render_stride_template.ll"));
@@ -423,6 +436,7 @@ mod on_device {
         // Byte `b` holds `0x10 + b`, so an element names the bytes read.
         let bytes: Vec<u8> = (0x10..0x50).collect();
         each_device(|name, _, device| {
+            let pulls = device.core().translator.profile().pulls_vertex_attributes();
             for (format, size) in [
                 (VertexFormat::UInt, 4),
                 (VertexFormat::UShort, 2),
@@ -431,7 +445,12 @@ mod on_device {
                 let mut want = Vec::new();
                 for offset in OFFSETS {
                     for v in 0..VERTICES {
-                        let at = (offset as usize / size) * size + 4 * v as usize;
+                        let from = if pulls {
+                            offset as usize
+                        } else {
+                            offset as usize / size * size
+                        };
+                        let at = from + 4 * v as usize;
                         let mut element = [0; 4];
                         element[..size].copy_from_slice(&bytes[at..at + size]);
                         want.extend([u32::from_le_bytes(element), v]);
@@ -468,7 +487,10 @@ mod on_device {
                             );
                         }
                     });
-                    assert!(!in_shader, "{label}: vertex input fetches");
+                    assert_eq!(
+                        in_shader, pulls,
+                        "{label}: vertex input fetches, pulls {pulls}"
+                    );
                     let got = first_words(&out, want.len());
                     assert_eq!(got, want, "{label}: each vertex's element and id");
                 }

@@ -267,20 +267,40 @@ mod on_device {
                 assert!(!encoder.facts.held && !encoder.push_filled);
                 assert_eq!(encoder.dirty_offsets, [0; crate::render::TABLES]);
                 draw(&mut encoder, 3)?;
-                assert_eq!(encoder.facts.vertex.len(), 1);
-                let old = encoder.facts.vertex[0].2;
-                encoder.set_vertex_buffer_offset(96, 0)?;
-                draw(&mut encoder, 3)?;
-                assert_eq!(encoder.facts.vertex[0].2, old + 32);
+                // A device whose profile pulls every attribute (one without unified memory, or the
+                // two-copy view) binds no vertex buffer in fixed function: the new offset moves
+                // the address the draw pushes.
+                let pulls = device.core().translator.profile().pulls_vertex_attributes();
+                if pulls {
+                    assert!(encoder.facts.vertex.is_empty());
+                    let before = encoder.push.clone();
+                    encoder.set_vertex_buffer_offset(96, 0)?;
+                    draw(&mut encoder, 3)?;
+                    compare_full_push(&encoder);
+                    assert_ne!(encoder.push, before);
+                } else {
+                    assert_eq!(encoder.facts.vertex.len(), 1);
+                    let old = encoder.facts.vertex[0].2;
+                    encoder.set_vertex_buffer_offset(96, 0)?;
+                    draw(&mut encoder, 3)?;
+                    assert_eq!(encoder.facts.vertex[0].2, old + 32);
+                }
                 encoder.set_vertex_buffer_offset(data.length(), 0)?;
-                assert!(matches!(
-                    draw(&mut encoder, 0),
-                    Err(Error::Refused(Refusal::VertexBufferOffset {
-                        index: 0,
-                        offset: 256,
-                        length: 256
-                    }))
-                ));
+                let past = draw(&mut encoder, 0);
+                if pulls {
+                    // A pulled fetch is checked against its buffer and reads zero past its end
+                    // (the translator's `lower::access::pulled`): nothing refuses the bind.
+                    past?;
+                } else {
+                    assert!(matches!(
+                        past,
+                        Err(Error::Refused(Refusal::VertexBufferOffset {
+                            index: 0,
+                            offset: 256,
+                            length: 256
+                        }))
+                    ));
+                }
                 encoder.end_encoding();
 
                 dispatch(&device, &commands, &examples, &data, &output)?;
