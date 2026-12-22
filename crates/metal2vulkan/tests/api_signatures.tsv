@@ -1910,6 +1910,7 @@ field	metal2vulkan::device::DeviceDescription.float_controls	pub float_controls:
 field	metal2vulkan::device::DeviceDescription.formats	pub formats: FormatSupport
 field	metal2vulkan::device::DeviceDescription.khr_format_feature_flags2	pub khr_format_feature_flags2: bool
 field	metal2vulkan::device::DeviceDescription.limits	pub limits: Limits
+field	metal2vulkan::device::DeviceDescription.pull_vertex_attributes	pub pull_vertex_attributes: bool
 field	metal2vulkan::device::DeviceDescription.subgroup	pub subgroup: SubgroupProperties
 field	metal2vulkan::device::DeviceDescription.vendor_id	pub vendor_id: u32
 field	metal2vulkan::device::EnableSet.extensions	pub extensions: BTreeSet<VkExtension>
@@ -6792,6 +6793,7 @@ method	metal2vulkan::device::DeviceProfile::interpolation_function_needs	pub fn 
 method	metal2vulkan::device::DeviceProfile::limits	pub fn limits(&self) -> &Limits
 method	metal2vulkan::device::DeviceProfile::link_standalone	pub fn link_standalone(&self, f: &CompiledFunction) -> Result<StandaloneModule, Error>
 method	metal2vulkan::device::DeviceProfile::plan_entry	pub fn plan_entry(&self, d: &EntryDescriptor<'_>, inputs: &LoweringInputs, budget: &Budget) -> (Result<EntryPlan, Error>, CompileReport)
+method	metal2vulkan::device::DeviceProfile::pulls_vertex_attributes	pub fn pulls_vertex_attributes(&self) -> bool
 method	metal2vulkan::device::DeviceProfile::push_window	pub fn push_window(&self) -> u32
 method	metal2vulkan::device::DeviceProfile::second_planes	pub fn second_planes(&self) -> bool
 method	metal2vulkan::device::DeviceProfile::simd_tier	pub fn simd_tier(&self, class: &SimdClass, stage: Stage) -> Result<Tier, Unsupported>
