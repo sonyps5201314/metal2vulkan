@@ -96,7 +96,7 @@ impl DeviceProfile {
     /// fixed-function vertex input: the description's `pull_vertex_attributes`, which a consumer
     /// whose vertex buffers may be system memory read across the bus sets. Measured on an
     /// RTX 4060 Laptop GPU (driver 581) with the vertex buffers in host memory: a draw's
-    /// fixed-function fetch of three attributes takes about 2.3 us, pulled 0.5 us, and pulled
+    /// fixed-function fetch of five attributes takes about 2.3 us, pulled 0.5 us, and pulled
     /// from device-local memory the same 0.5 us as fixed function from it.
     pub fn pulls_vertex_attributes(&self) -> bool {
         self.pull_vertex_attributes
