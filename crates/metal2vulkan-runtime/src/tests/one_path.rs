@@ -83,10 +83,15 @@ const DEVICE_TYPE: &[&str] = &["device_type", "deviceType"];
 /// The lines that may hold what the scan finds on them, each by its crate's path and its text
 /// with the comment removed and trimmed.
 const ALLOWED: &[(&str, &str)] = &[
-    // Unified memory, decided by Vulkan's device type alone (rule 2).
+    // Unified memory, decided by Vulkan's device type alone (rule 2), and the vertex pulling the
+    // translator does without it.
     (
         "metal2vulkan-runtime/src/device.rs",
         "properties.device_type,",
+    ),
+    (
+        "metal2vulkan-runtime/src/device.rs",
+        "description.device_type,",
     ),
     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
     // made it, as a Vulkan pipeline cache's header keeps its data to them.

@@ -50,6 +50,11 @@ const SPIRV_VAL_RELAXATIONS: [(VkFeature, &str); 4] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceProfile {
     fields: ProfileFields,
+    /// [`DeviceProfile::pulls_vertex_attributes`]: the description's
+    /// `pull_vertex_attributes`, beside the fields rather than one of them, so a profile that
+    /// pulls nothing keeps the fingerprint (and the `Debug` text stored observations name) it had
+    /// before the fact existed.
+    pull_vertex_attributes: bool,
     /// [`DeviceProfile::fingerprint`], derived once here, where the fields are fixed.
     ///
     /// Deriving it renders every field of the profile -- a format table alone is tens of
@@ -63,13 +68,15 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
-    /// The profile of `fields`, with its fingerprint derived (the only way to build one): the
-    /// fingerprint is a function of the fields, so holding them together is what keeps it true of
-    /// them. A test's edit goes through `edit`, which only the crate's tests build.
-    pub(crate) fn of(fields: ProfileFields) -> DeviceProfile {
-        let fingerprint = fingerprint_of(&fields);
+    /// The profile of `fields`, pulling every vertex attribute where `pull_vertex_attributes`,
+    /// with its fingerprint derived (the only way to build one): the fingerprint is a function of
+    /// the fields, so holding them together is what keeps it true of them. A test's edit goes
+    /// through `edit`, which only the crate's tests build.
+    pub(crate) fn of(fields: ProfileFields, pull_vertex_attributes: bool) -> DeviceProfile {
+        let fingerprint = fingerprint_of(&fields, pull_vertex_attributes);
         DeviceProfile {
             fields,
+            pull_vertex_attributes,
             fingerprint,
         }
     }
@@ -80,8 +87,19 @@ impl DeviceProfile {
     #[cfg(test)]
     pub(crate) fn edit<T>(&mut self, change: impl FnOnce(&mut ProfileFields) -> T) -> T {
         let answer = change(&mut self.fields);
-        self.fingerprint = fingerprint_of(&self.fields);
+        self.fingerprint = fingerprint_of(&self.fields, self.pull_vertex_attributes);
         answer
+    }
+
+    /// Whether every `[[stage_in]]` attribute of every render pipeline is pulled through its
+    /// buffer's device address at the layout's pushed stride, none fetched by the device's
+    /// fixed-function vertex input: the description's `pull_vertex_attributes`, which a consumer
+    /// whose vertex buffers may be system memory read across the bus sets. Measured on an
+    /// RTX 4060 Laptop GPU (driver 581) with the vertex buffers in host memory: a draw's
+    /// fixed-function fetch of three attributes takes about 2.3 us, pulled 0.5 us, and pulled
+    /// from device-local memory the same 0.5 us as fixed function from it.
+    pub fn pulls_vertex_attributes(&self) -> bool {
+        self.pull_vertex_attributes
     }
 
     /// The profile's fields: internal; the profile is opaque to consumers, who compare
@@ -439,8 +457,9 @@ pub(crate) fn fingerprints_derived() -> u64 {
 
 /// The fingerprint of `fields` ([`DeviceProfile::fingerprint`]): the rendering streams into the
 /// hash, because a materialized rendering of a profile with a format table is tens of kilobytes
-/// that no input-scaled ledger charge accounts for.
-fn fingerprint_of(fields: &ProfileFields) -> Hash256 {
+/// that no input-scaled ledger charge accounts for. A profile that pulls every vertex attribute
+/// adds a tag after the rendering; one that does not hashes the rendering alone.
+fn fingerprint_of(fields: &ProfileFields, pull_vertex_attributes: bool) -> Hash256 {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
     struct Hashing(Sha256);
@@ -456,6 +475,9 @@ fn fingerprint_of(fields: &ProfileFields) -> Hash256 {
     // `Hashing` never fails, and `Debug` of these plain-data types only fails when the
     // writer does.
     let _ = write!(h, "{:?}", fields);
+    if pull_vertex_attributes {
+        h.0.update(b"\0pull_vertex_attributes");
+    }
     h.0.finalize().into()
 }
 

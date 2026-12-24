@@ -756,7 +756,23 @@ impl Device {
             ..capabilities
         };
         // SAFETY: `raw` is the instance's, which was made at the floor's version.
-        let description = unsafe { description(vk_instance, raw, &capabilities) }?;
+        let mut description = unsafe { description(vk_instance, raw, &capabilities) }?;
+        // Without unified memory (`Device::has_unified_memory`: Vulkan's device type alone), a
+        // Shared or imported vertex buffer is system memory, which the device's fixed-function
+        // vertex input fetches across the bus far slower than a shader's loads read it: the
+        // translator pulls every vertex attribute there
+        // (`DeviceProfile::pulls_vertex_attributes`).
+        {
+            use metal2vulkan::vk::PhysicalDeviceType as Type;
+            description.pull_vertex_attributes = !matches!(
+                description.device_type,
+                Some(Type::INTEGRATED_GPU | Type::CPU)
+            );
+        }
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        {
+            description.pull_vertex_attributes |= options.two_copies;
+        }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let description = match options.described {
             Some(described) => described(description),
