@@ -57,6 +57,15 @@ pub struct DeviceDescription {
     /// `maxBufferLength` and the runtime's heap sizes read them from the `Device`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub allocation: AllocationLimits,
+    /// The consumer's vertex buffers may be memory the device reads across its bus (system
+    /// memory on a device without unified memory), which a fixed-function vertex input fetches
+    /// far slower than a shader's loads: every attribute of every render pipeline is then pulled
+    /// through its buffer's device address ([`DeviceProfile::pulls_vertex_attributes`]). Not a
+    /// query: the consumer states where it keeps its buffers. False by default.
+    ///
+    /// [`DeviceProfile::pulls_vertex_attributes`]: crate::device::DeviceProfile::pulls_vertex_attributes
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pull_vertex_attributes: bool,
 }
 
 /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
@@ -102,6 +111,7 @@ impl DeviceDescription {
             formats: FormatSupport::default(),
             khr_format_feature_flags2: false,
             allocation: AllocationLimits::default(),
+            pull_vertex_attributes: false,
         }
     }
 

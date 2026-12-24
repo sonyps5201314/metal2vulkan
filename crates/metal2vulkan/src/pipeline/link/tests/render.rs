@@ -640,6 +640,39 @@ fn vertex_input_follows_the_projection_on_every_committed_profile() {
     }
 }
 
+/// On a profile that pulls every vertex attribute (`DeviceProfile::pulls_vertex_attributes`),
+/// every pipeline's projection and vertex input pull every attribute, as the forms that pull every
+/// attribute do: no binding, no location. Its fields are the profile's without it, and its
+/// fingerprint another, while the profile without it keeps its own.
+#[test]
+fn a_profile_that_pulls_vertex_attributes_pulls_every_attribute() {
+    for (stem, p) in &crate::spirv::testing::committed_profiles().expect("profiles") {
+        let pulling = DeviceProfile::of(p.fields().clone(), true);
+        assert!(pulling.pulls_vertex_attributes(), "{stem}");
+        assert!(!p.pulls_vertex_attributes(), "{stem}");
+        assert_ne!(pulling.fingerprint(), p.fingerprint(), "{stem}");
+        let same = DeviceProfile::of(p.fields().clone(), false);
+        assert_eq!(same.fingerprint(), p.fingerprint(), "{stem}");
+        let d = descriptor();
+        let Ok(proj) =
+            vertex::vertex_fetch_projection_for(Some(&d), &floats(&[0, 1, 4]), &pulling, false)
+        else {
+            continue;
+        };
+        assert_eq!(proj.attributes.len(), 3, "{stem}");
+        assert!(
+            (proj.attributes.values()).all(|f| *f != VertexFetch::FixedFunction),
+            "{stem}"
+        );
+        let va = artifact(vertex_stage(&pulling, &d, &[0, 1, 4]), None);
+        let l = link(&[&va], &render_with(d), &pulling).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let vi = &l.vertex_input;
+        assert!(vi.attributes.is_empty() && vi.bindings.is_empty(), "{stem}");
+        let pulled: Vec<u32> = vi.pulled.iter().map(|a| a.attribute).collect();
+        assert_eq!(pulled, [0, 1, 4], "{stem}");
+    }
+}
+
 /// An attribute set past the device's attribute or binding limit is refused (`VertexInputLayout`,
 /// naming the limit), and under a form that pulls every attribute a pulled attribute links with
 /// its layout; a stage compiled under another projection is refused.
