@@ -9421,6 +9421,28 @@ cache is answered compile-required on both.
   - Both command buffers of a segment run, or neither: a segment whose end fails, or whose submission
     is withdrawn for want of memory (above), leaves the bytes of its copies as they were, those that
     went ahead among them.
+- Indices of a Shared buffer on a device without unified memory. Such a buffer lies in host memory,
+  and the fixed-function index fetch of a draw waits for the bus before the draw's first vertex, so
+  a program that draws one mesh some thousand times waits as often for the same bytes. The second
+  direct draw of a segment that reads a range of such a buffer as its indices has the range copied
+  into device memory, ahead of the segment with the copies that go there (above), and it and each
+  later draw of the range read the copy (`Metrics::index_copies`, `Metrics::index_copy_bytes`). A
+  range that one draw reads is never copied, so the bus carries no more bytes than without. Metal
+  makes no such copy: a known gap (below), kept as no Vulkan state asks a device to fetch indices
+  from host memory as fast as from its own.
+  - A draw reads a copy only where every command before it in the segment is accounted for and
+    wrote none of the range's bytes, as told by the ranges above: a draw behind a dispatch, a draw
+    that writes memory, a blit that wrote the range, an indirect command buffer or an encoder with
+    a visibility result buffer reads the buffer itself, as does every indirect draw, whose count
+    only the GPU knows. The program's own writes come before the commit, as Metal asks.
+  - A segment tells 1,024 ranges apart and copies 16 MiB at most, into Private blocks its command
+    buffer keeps until it retires. A device with unified memory makes no copy and looks at nothing.
+  - On a GeForce RTX 4060 Laptop (Windows, driver 581.57), of a frame of 20,000 draws of the same 138
+    indices each takes 0.03 to 0.1 us of the GPU, as one with no indices does at the same clock, and
+    took 0.55 us. Chrome's WebGL draws from Shared indices: the WebGL Aquarium of 20,000 fish ran at
+    67 to 78 frames a second over three starts, the GPU 36 to 38% busy, and without the copies at 53
+    to 67 over four, the GPU 74 to 85% busy. Safari's draws from Managed indices, which the device
+    has a copy of, and runs as it did.
 - `RenderCommandEncoder::continue_in(&next)` has no Metal counterpart: it cuts the open pass in two
   between two command buffers of one queue, so the GPU can start on the first piece while the
   second is encoded. The pass so far ends in the encoder's command buffer, every attachment
@@ -10364,6 +10386,9 @@ cache is answered compile-required on both.
 
 ### Known gaps of render encoders
 
+- On a device without unified memory, indices of a Shared buffer that two draws of a segment read
+  are copied into device memory once for them (Render encoders, above). Metal makes no copy. Counted
+  in `Metrics::index_copies` and `Metrics::index_copy_bytes`.
 - There is no parallel render command encoder (`MTLParallelRenderCommandEncoder`). A consumer writes
   its children's calls one after another into one render encoder, in the order the children were
   made, each from an encoder's default state. What a guest sees is the same (the conformance cases
