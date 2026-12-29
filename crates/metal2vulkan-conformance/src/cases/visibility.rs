@@ -23,6 +23,10 @@
 //!   after it, `Disabled` at another offset, and two draws at one offset; then a second pass over
 //!   the same buffer, which rewrites only its own offset.
 //! - An offset taken again after another offset, in both orders.
+//!   Metal documents an offset as set once a pass, and its validation layer refuses the second set
+//!   ("using the same offset (0) in the visibility buffer twice in the same command encoder is not
+//!   allowed"): this row, the counted ones and the accumulated one record what an Apple GPU does without
+//!   the layer. The runtime refuses the second set (`Refusal::VisibilityResultOffsetTaken`).
 //! - A draw behind the cleared depth, which passes no sample: the one shape here with a **depth
 //!   attachment** and a depth/stencil state.
 //! - An indirect draw of no instances.
@@ -877,20 +881,28 @@ impl Case for Visibility {
         self.shape.name
     }
 
-    /// Each word whose last mode, as a command buffer's words are read, is `Boolean` compares as
-    /// zero or nonzero alone (`BOOLEAN_WORD`).
+    /// Each word whose last mode, as a command buffer's words are read, is `Boolean` with a draw that
+    /// covers something compares as zero or nonzero alone (`BOOLEAN_WORD`).
     fn allowances(&self) -> Vec<Allowance> {
         let mut boolean = std::collections::BTreeMap::new();
         let mut allowances = Vec::new();
         for group in groups(self.shape) {
             for &index in &group {
+                let mut set = None;
                 for act in self.shape.passes[index] {
-                    if let Act::Mode(mode, offset) = act {
-                        match mode {
-                            VisibilityResultMode::Boolean => boolean.insert(*offset, true),
-                            VisibilityResultMode::Counting => boolean.insert(*offset, false),
-                            VisibilityResultMode::Disabled => None,
-                        };
+                    match (act, set) {
+                        (Act::Mode(VisibilityResultMode::Counting, offset), _) => {
+                            boolean.insert(*offset, false);
+                            set = None;
+                        }
+                        (Act::Mode(mode, offset), _) => {
+                            set = (*mode == VisibilityResultMode::Boolean).then_some(*offset);
+                        }
+                        // A mode whose draws cover nothing leaves 0, which compares exactly.
+                        (Act::Draw { covering: true, .. }, Some(offset)) => {
+                            boolean.insert(offset, true);
+                        }
+                        _ => {}
                     }
                 }
             }

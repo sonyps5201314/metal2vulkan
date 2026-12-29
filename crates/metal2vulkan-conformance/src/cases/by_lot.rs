@@ -1,6 +1,9 @@
 //! What the cases drawn by lot share: a chance order that is the same each time, the turns a row is
 //! made of, and the way a wrong answer shrinks to the turns it needs.
 
+use metal2vulkan::metal::state::StencilDescriptor;
+use metal2vulkan::metal::{CompareFunction, StencilOperation};
+
 /// Numbers in a chance order that is the same each time.
 pub(super) struct Lot(u32);
 
@@ -95,5 +98,65 @@ impl Part {
                 true
             }
         }
+    }
+}
+
+/// Whether `new` passes `compare` over what is `kept`.
+pub(super) fn compares(compare: CompareFunction, new: f64, kept: f64) -> bool {
+    match compare {
+        CompareFunction::Never => false,
+        CompareFunction::Less => new < kept,
+        CompareFunction::Equal => new == kept,
+        CompareFunction::LessEqual => new <= kept,
+        CompareFunction::Greater => new > kept,
+        CompareFunction::NotEqual => new != kept,
+        CompareFunction::GreaterEqual => new >= kept,
+        CompareFunction::Always => true,
+        other => unreachable!("Metal has no {other:?} here"),
+    }
+}
+
+/// What `operation` leaves of a stencil of `kept`.
+pub(super) fn stencil_left(
+    face: &StencilDescriptor,
+    operation: StencilOperation,
+    kept: u32,
+    to: u32,
+) -> u32 {
+    let new = match operation {
+        StencilOperation::Keep => kept,
+        StencilOperation::Zero => 0,
+        StencilOperation::Replace => to,
+        StencilOperation::IncrementClamp => (kept + 1).min(0xff),
+        StencilOperation::DecrementClamp => kept.saturating_sub(1),
+        StencilOperation::Invert => !kept,
+        StencilOperation::IncrementWrap => kept + 1,
+        StencilOperation::DecrementWrap => kept.wrapping_sub(1),
+        other => unreachable!("Metal has no {other:?} here"),
+    };
+    (kept & !face.write_mask | new & face.write_mask) & 0xff
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::transcript::Node;
+
+    fn names(node: &Node, name: &str) -> bool {
+        node.name.as_str() == name || node.children.iter().any(|child| names(child, name))
+    }
+
+    /// A case drawn by lot says `smallest` where a side's answer parts from its own model of Metal's
+    /// documents. A recording with one holds a wrong answer of Metal's, or a wrong model.
+    #[test]
+    fn metal_answers_every_lot_as_its_documents_say() {
+        let wrong: Vec<_> = (crate::cases::all().iter())
+            .filter_map(|case| crate::recording::read(case.name()).ok())
+            .filter(|recording| {
+                let outcomes = recording.answers.iter().flat_map(|answer| &answer.outcomes);
+                (outcomes.into_iter()).any(|outcome| names(&outcome.transcript.root, "smallest"))
+            })
+            .map(|recording| recording.case)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

@@ -255,10 +255,10 @@ requirements! {
     /// candidate maps no case's indirect command buffer ([`Limit::Candidate`]).
     IndirectComputeCommands = "indirect_compute_commands", ENGINE, Candidate;
     /// An indirect command buffer of render commands whose descriptor allows mesh draws, of
-    /// threadgroups or threads (`executor_contract::case_requirements`). The runtime makes none
-    /// (`metal2vulkan_runtime::Gap::IndirectCommandBuffers` of
-    /// `IndirectCommandsKind::CommandTypes`), a known gap its README states, which is its guard.
-    IndirectMeshDraws = "indirect_mesh_draws", ENGINE, Runtime;
+    /// threadgroups or threads (`executor_contract::case_requirements`), encoded by a function or
+    /// by the host. The runtime makes it on a device with the mesh stages; the engine's candidate
+    /// maps no case's indirect command buffer ([`Limit::Candidate`]).
+    IndirectMeshDraws = "indirect_mesh_draws", ENGINE, Candidate;
     /// An indirect command buffer of render commands whose descriptor allows no mesh draw
     /// (`executor_contract::case_requirements`): plain, indexed, patch or indexed patch draws, with
     /// their own pipeline state and buffers or the encoder's, encoded by a function or by the
@@ -267,16 +267,14 @@ requirements! {
     IndirectRenderCommands = "indirect_render_commands", ENGINE, Candidate;
     /// A render or compute pipeline state an argument buffer holds
     /// (`executor_contract::case_requirements`, the case's `pipeline_states`). The runtime's
-    /// pipeline states answer no `gpuResourceID`, so no call of it gives the word a program writes
-    /// into an argument buffer's pipeline-state field, and a function that sets a command's
-    /// pipeline state from one is the translator's refusal
-    /// (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`).
-    ArgumentBufferPipelineState = "argument_buffer_pipeline_state", ENGINE, Runtime;
+    /// pipeline states answer their `gpuResourceID`, the word a program writes there; the engine's
+    /// candidate makes no case's pipeline state for one ([`Limit::Candidate`]).
+    ArgumentBufferPipelineState = "argument_buffer_pipeline_state", ENGINE, Candidate;
     /// A texture or sampler handle a function loads from a buffer argument that binds no argument
     /// buffer (`air.buffer` with no `air.indirect_buffer` layout: a `void *` or plain-data buffer read
     /// as a struct of handles) by a load no case places (`executor_contract::layoutless_handles`):
-    /// at an offset that is not a constant (an array of handles indexed at run time, which no
-    /// Metal record covers yet), through a pointer itself loaded from memory (a buffer nested in
+    /// at an offset that is not a constant (an array of handles indexed at run time),
+    /// through a pointer itself loaded from memory (a buffer nested in
     /// the bound one), through thread memory that buffer's bytes were copied or stored into, or in
     /// code the trace does not follow (a function the module only declares that is no
     /// visible-function reference and no runtime routine, passed a pointer into that buffer). A

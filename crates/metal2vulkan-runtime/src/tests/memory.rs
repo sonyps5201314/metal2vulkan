@@ -135,7 +135,7 @@ fn the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed() {
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::device::lock;
     use crate::memory::Internal;
     use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
@@ -164,6 +164,23 @@ mod on_device {
     /// its first work: the zero source and the parameter ring's first block. The staging region
     /// is the first copy's.
     const INTERNALS: u64 = 2;
+
+    /// What a device of `physical` holds once its block-maker thread made its internals: them, and
+    /// one unit in each of its pool's stores.
+    pub(crate) fn blocks_at_rest(name: &str, physical: &crate::PhysicalDevice) -> u32 {
+        let device = Device::new(physical, idle_clock_held())
+            .unwrap_or_else(|error| panic!("{name}: a device to count: {error}"));
+        device.core().pool.await_internals();
+        let blocks = device.counters().gauges().blocks;
+        assert_eq!(blocks, at_rest(&device), "{name}: at the making");
+        u32::try_from(blocks).expect("a count")
+    }
+
+    /// The allocations of a device that holds [`INTERNALS`] and one unit in each of its pool's
+    /// stores.
+    fn at_rest(device: &Device) -> u64 {
+        INTERNALS + device.core().pool.stores().count() as u64
+    }
 
     /// Of [`INTERNALS`], those `Metrics::blocks_made` counts: both.
     const INTERNAL_BLOCKS: u64 = 2;
@@ -623,7 +640,7 @@ mod on_device {
             let clone = view.clone();
             let live = counters.gauges();
             assert_eq!(live.buffers, 2, "{name}: a clone is the same buffer");
-            assert!(live.blocks >= INTERNALS + 2, "{name}: {live:?}");
+            assert!(live.blocks >= at_rest(&device), "{name}: {live:?}");
             assert!(counters.metrics().blocks_made >= INTERNAL_BLOCKS + 2);
             drop(clone);
             assert_eq!(counters.gauges().buffers, 2);
@@ -840,6 +857,7 @@ mod on_device {
                 core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared),
                 "{name}: the first allocations as the device returns"
             );
+            let private_units = core.pool.of(MemoryClass::Private).count() as u64;
             let gauges = counters.gauges();
             assert_eq!(
                 (
@@ -847,7 +865,7 @@ mod on_device {
                     gauges.shared_idle_bytes,
                     gauges.private_idle_bytes
                 ),
-                (INTERNALS + 2, len, len),
+                (at_rest(&device), len, len * private_units),
                 "{name}: the internals and the first allocations"
             );
             // Each class's take site, whose allocations and takes landed ahead count apart.
@@ -1075,11 +1093,11 @@ mod on_device {
         }
     }
 
-    /// The consumer's hook maps each allocation of the pool before any block of it goes out, on
-    /// the thread that made it, counted where it ran: each class's first in the device's making,
-    /// on the thread that made the device; one a take that no free range fits makes, inside the
-    /// take, on the taker's thread; one made ahead of need, on the block-maker thread. While the
-    /// hook maps nothing, a take that no free range fits is refused with
+    /// The consumer's hook maps each allocation of the pool before any block of it goes out, on the
+    /// thread that made it, counted where it ran: the first of each of the pool's stores in the
+    /// device's making, on the thread that made the device; one a take that no free range fits
+    /// makes, inside the take, on the taker's thread; one made ahead of need, on the block-maker
+    /// thread. While the hook maps nothing, a take that no free range fits is refused with
     /// `Limit::AllocationNotMapped`, its allocation freed and counted, the gauges as they were;
     /// once it maps again, the same take is a block. Teardown unmaps each allocation mapped once,
     /// and never the one refused.
@@ -1096,14 +1114,21 @@ mod on_device {
             let core = device.core();
             let counters = device.counters();
             let made = hook.mapped();
+            let first: Vec<_> = (core.pool.stores())
+                .map(|store| {
+                    let class = store.class();
+                    let mapped = class == MemoryClass::Shared;
+                    (class, class.block_len(), mapped, this_thread.clone())
+                })
+                .collect();
             assert_eq!(
                 (made.iter())
                     .map(|m| (m.class, m.len, m.contents.is_some(), m.thread.clone()))
                     .collect::<Vec<_>>(),
-                [(MemoryClass::Private, false), (MemoryClass::Shared, true)]
-                    .map(|(class, mapped)| (class, class.block_len(), mapped, this_thread.clone())),
-                "{name}: each class's first allocation, mapped in the device's making"
+                first,
+                "{name}: each store's first allocation, mapped in the device's making"
             );
+            let first = first.len();
             let metrics = counters.metrics();
             assert_eq!(
                 (
@@ -1111,7 +1136,7 @@ mod on_device {
                     metrics.allocations_mapped_on_takes,
                     metrics.allocation_map_refusals
                 ),
-                (2, 0, 0),
+                (first as u64, 0, 0),
                 "{name}"
             );
 
@@ -1128,11 +1153,11 @@ mod on_device {
             assert_eq!(
                 (
                     mapped.len(),
-                    mapped[2].allocation,
-                    mapped[2].len,
-                    mapped[2].thread.as_deref()
+                    mapped[first].allocation,
+                    mapped[first].len,
+                    mapped[first].thread.as_deref()
                 ),
-                (3, long.allocation, 24 * MIB, Some("m2v-test-taker")),
+                (first + 1, long.allocation, 24 * MIB, Some("m2v-test-taker")),
                 "{name}: the take's allocation, mapped on the taker's thread"
             );
 
@@ -1142,9 +1167,9 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: a block of 12 MiB: {error}"));
             hook.assert_mapped(name, &low);
             within("the allocation made ahead", || {
-                hook.mapped().len() == 4 && core.pool.stocked(MemoryClass::Shared)
+                hook.mapped().len() == first + 2 && core.pool.stocked(MemoryClass::Shared)
             });
-            let ahead = hook.mapped()[3].clone();
+            let ahead = hook.mapped()[first + 1].clone();
             assert_eq!(
                 (ahead.class, ahead.len, ahead.thread.as_deref()),
                 (
@@ -1160,7 +1185,7 @@ mod on_device {
                     metrics.allocations_mapped,
                     metrics.allocations_mapped_on_takes
                 ),
-                (3, 1),
+                (first as u64 + 1, 1),
                 "{name}"
             );
 
@@ -1922,7 +1947,7 @@ mod on_device {
                     gauges.shared_idle_bytes,
                     gauges.shared_idle_age_nanos
                 ),
-                (INTERNALS + 2, len, 0),
+                (at_rest(&device), len, 0),
                 "{name}: the reserve of each class, kept and unweighed"
             );
             let metrics = counters.metrics();
@@ -1961,7 +1986,8 @@ mod on_device {
     /// ahead, leave the class four units, three in use and the reserve made after them. Given
     /// back, the three are freed once the idle age and the idle events have passed; the reserve,
     /// the last made, stays, unweighed, and nothing more is made or freed past them again.
-    /// Nothing commits, and the held clock keeps the device from being quiet.
+    /// Nothing commits, and the held clock keeps the device from being quiet. Each store the pool
+    /// keeps of a class has a reserve of its own.
     #[test]
     fn every_device_keeps_one_wholly_free_unit_per_class_once_passed_over() {
         let instance = crate::tests::validation::instance(&[]);
@@ -1990,10 +2016,11 @@ mod on_device {
                     .filter(|&(_, len, live, free)| len == unit && live == 0 && free == len)
                     .count()
             };
+            let reserves = |class: MemoryClass| core.pool.of(class).count();
             for class in CLASSES {
                 assert_eq!(
                     (core.pool.allocations(class).len(), whole(class)),
-                    (4, 1),
+                    (3 + reserves(class), reserves(class)),
                     "{name}: {class:?}: three units in use and the reserve"
                 );
             }
@@ -2009,7 +2036,11 @@ mod on_device {
                 ids.iter().all(|&id| core.pool.holds(id))
             });
             for class in CLASSES {
-                assert_eq!(whole(class), 4, "{name}: {class:?}: four wholly free units");
+                assert_eq!(
+                    whole(class),
+                    3 + reserves(class),
+                    "{name}: {class:?}: the wholly free units"
+                );
             }
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
@@ -2025,7 +2056,7 @@ mod on_device {
                 let allocations = core.pool.allocations(class);
                 assert_eq!(
                     (allocations.len(), whole(class)),
-                    (1, 1),
+                    (reserves(class), reserves(class)),
                     "{name}: {class:?}: one wholly free unit and no other: {allocations:?}"
                 );
             }
@@ -2044,7 +2075,7 @@ mod on_device {
                     gauges.shared_idle_age_nanos,
                     gauges.private_idle_age_nanos
                 ),
-                (unit, unit, 0, 0),
+                (unit, unit * reserves(MemoryClass::Private) as u64, 0, 0),
                 "{name}: each class's reserve, unweighed"
             );
             let frees = core.pool.frees();
@@ -2111,7 +2142,7 @@ mod on_device {
                     gauges.shared_reserve_bytes,
                     gauges.shared_idle_age_nanos
                 ),
-                (INTERNALS + 2, unit, unit, 0),
+                (at_rest(&device), unit, unit, 0),
                 "{name}: one unit allocation of each class, the Shared one the reserve"
             );
             assert_eq!(
@@ -2494,9 +2525,9 @@ mod on_device {
         }
     }
 
-    /// With the device's `maxMemoryAllocationCount` answered as the first two allocations', the
-    /// zero source's and the ring block's (`Device::open`), the count is reached once the
-    /// block-maker thread made those two: its staging region is refused, and so is its next
+    /// With the device's `maxMemoryAllocationCount` answered as the first allocations', the zero
+    /// source's and the ring block's ([`blocks_at_rest`]), the count is reached once the
+    /// block-maker thread made the last two: its staging region is refused, and so is its next
     /// Private allocation once a texture's block takes the first one whole. Past the count, a
     /// texture longer than an allocation, whose block takes an allocation of its own, and the
     /// staging region the first copy makes where the block-maker thread made none are
@@ -2506,13 +2537,13 @@ mod on_device {
     #[test]
     fn every_device_refuses_an_allocation_past_its_count() {
         use crate::{IndexClass, PixelFormat, Region, TextureDescriptor, TextureType};
-        const MAX: u32 = INTERNAL_BLOCKS as u32 + 2;
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
+            let count = blocks_at_rest(name, physical);
             let device = Device::open(physical, idle_clock_held(), |limits| {
-                limits.max_memory_allocation_count = MAX;
+                limits.max_memory_allocation_count = count;
             })
             .unwrap_or_else(|error| panic!("{name}: {error}"));
             let counters = device.counters();
@@ -2520,7 +2551,7 @@ mod on_device {
             let gauges = counters.gauges();
             assert_eq!(
                 (gauges.blocks, gauges.staging_bytes),
-                (u64::from(MAX), 0),
+                (u64::from(count), 0),
                 "{name}: the first allocations, the zero source and the ring's block, no region"
             );
             device
@@ -2538,14 +2569,14 @@ mod on_device {
             );
             large.array_length = 3;
             match device.new_texture(&large, Some(4097)) {
-                Err(Error::Limit(Limit::MemoryAllocations { max: MAX })) => {}
+                Err(Error::Limit(Limit::MemoryAllocations { max })) if max == count => {}
                 Err(error) => panic!("{name}: a long texture past the count: {error}"),
                 Ok(_) => panic!("{name}: a long texture past the count was made"),
             }
             let gauges = counters.gauges();
             assert_eq!(
                 (gauges.blocks, gauges.textures, gauges.descriptor_slots),
-                (u64::from(MAX), 1, 1),
+                (u64::from(count), 1, 1),
                 "{name}: after the refused texture"
             );
             let whole = Region {
@@ -2554,12 +2585,12 @@ mod on_device {
             };
             match first.replace_region(whole, 0, 0, crate::HostBytes::from(&[0x5A; 64][..]), 16, 64)
             {
-                Err(Error::Limit(Limit::MemoryAllocations { max: MAX })) => {}
+                Err(Error::Limit(Limit::MemoryAllocations { max })) if max == count => {}
                 other => panic!("{name}: the staging region past the count: {other:?}"),
             }
             assert_eq!(
                 counters.gauges().blocks,
-                u64::from(MAX),
+                u64::from(count),
                 "{name}: after the refused staging region"
             );
             // Placed in the texture block: no allocation.
@@ -2569,12 +2600,12 @@ mod on_device {
                         .unwrap_or_else(|error| panic!("{name}: texture {index}: {error}"))
                 })
                 .collect();
-            assert_eq!(counters.gauges().blocks, u64::from(MAX), "{name}");
+            assert_eq!(counters.gauges().blocks, u64::from(count), "{name}");
             drop(placed);
             drop(first);
             drop(device);
             within("the teardown", || counters.gauges() == Gauges::default());
-            println!("memory: {name}: refused past {MAX} allocations");
+            println!("memory: {name}: refused past {count} allocations");
         }
     }
 
@@ -3036,9 +3067,11 @@ mod on_device {
         let mut per_pair = Vec::new();
         for count in [16, 256, 1_024] {
             let pool = Pool::new(None, Counters::new(), 1, 16);
-            pool.stock_for_test(MemoryClass::Private, count);
-            let take =
-                || (pool.land_for_test(MemoryClass::Private, 64 << 10)).expect("a take that lands");
+            pool.stock_for_test(MemoryClass::Private, count, false);
+            let take = || {
+                (pool.land_for_test(MemoryClass::Private, 64 << 10, None))
+                    .expect("a take that lands")
+            };
             // One pair first, so the counted ones find the pool's vectors grown.
             pool.give_back(take());
             let ((), counted) = (counter.measure(|| {

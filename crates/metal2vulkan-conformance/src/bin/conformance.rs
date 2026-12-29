@@ -5,6 +5,7 @@
 //! conformance record [case ...]
 //! conformance replay [--cpu] [--part K/N] [--runs N | --alone] [--built DIR] [case ...]
 //! conformance repeat [--cpu] [case ...]
+//! conformance check [--device NAME] [--go-on [--limit SECONDS]] [--part K/N] [--from CASE] [case ...]
 //! conformance vary [--cpu] TABLE NUMBER
 //! conformance cases
 //! ```
@@ -38,7 +39,8 @@
 //! replay it at once, as `scripts/lavapipe-image/lavapipe-image replay` does.
 //!
 //! `replay --alone` runs the runtime's side of each case once and prints its answers beside no
-//! recording ([`run::alone`]): the way a case runs on lavapipe before a Mac records it.
+//! recording ([`run::alone`]): the way a case runs on lavapipe before a Mac records it. A note
+//! nothing declares is printed as `undeclared CASE: CODE`.
 //!
 //! `replay --built DIR` gives the runtime's side the builds `DIR` holds of the fixtures
 //! ([`fixture::take_builds_from`]), such as those for an older macOS, against the same recordings;
@@ -47,6 +49,14 @@
 //! `repeat` takes the cases that draw or work on a texture again and again on devices seconds old,
 //! and fails where a case does not answer as it first did on its device
 //! ([`metal2vulkan_conformance::repeat`]). It compares with no recording.
+//!
+//! `check` runs each case on this Mac's own Metal and compares it with its recording ([`run::check`]):
+//! how another chip, another macOS or another Metal driver answers. `--device NAME` takes the one
+//! device whose name or class holds `NAME` in place of the system's default. It writes no recording,
+//! and reads no ledger. `--go-on` runs the cases in children of this command and goes on behind one
+//! that ends its process ([`metal2vulkan_conformance::go_on`]); one that gives no answer within
+//! `--limit SECONDS` stops the run, and the same command with `--from CASE` starts at that case of
+//! its selection.
 //!
 //! `vary` runs one row of a table of options (`option-pairs-TABLE.tsv`), then the row with each of its
 //! values set back to the first of its dimension ([`run::vary`]): what differs between two devices,
@@ -63,6 +73,7 @@ const USAGE: &str = "\
 conformance record [case ...]
 conformance replay [--cpu] [--part K/N] [--runs N | --alone] [--built DIR] [case ...]
 conformance repeat [--cpu] [case ...]
+conformance check [--device NAME] [--go-on [--limit SECONDS]] [--part K/N] [--from CASE] [case ...]
 conformance vary [--cpu] TABLE NUMBER
 conformance cases
 
@@ -91,7 +102,7 @@ fn command() -> Result<bool, String> {
         eprintln!("{USAGE}");
         return Ok(false);
     };
-    let mut venues = Venues::Gpu;
+    let mut on = None;
     let mut names = Vec::new();
     // One pass where nothing says otherwise: the point of a replay is one honest pass over a venue,
     // and a venue is shared. More than one is asked for, and what it buys is the run-to-run
@@ -100,17 +111,30 @@ fn command() -> Result<bool, String> {
     let mut alone = false;
     let mut built = false;
     let mut part = None;
+    let mut device = None;
+    let mut from = None;
+    let mut going_on = false;
+    let mut limit = None;
     let mut words = words.peekable();
     while let Some(word) = words.next() {
         match word.as_str() {
-            "--cpu" => venues = Venues::Cpu,
-            "--gpu" => venues = Venues::Gpu,
+            "--cpu" => on = Some(Venues::Cpu),
+            "--gpu" => on = Some(Venues::Gpu),
             "--alone" => alone = true,
             "--built" => {
                 let dir = words.next().ok_or("--built wants a directory")?;
                 fixture::take_builds_from(std::path::Path::new(&dir))?;
                 built = true;
             }
+            "--from" => from = Some(words.next().ok_or("--from wants a case")?),
+            "--go-on" => going_on = true,
+            "--limit" => {
+                let value = words.next().ok_or("--limit wants a number of seconds")?;
+                let seconds = (value.parse())
+                    .map_err(|_| format!("--limit {value}: not a number of seconds"))?;
+                limit = Some(std::time::Duration::from_secs(seconds));
+            }
+            "--device" => device = Some(words.next().ok_or("--device wants a name")?),
             "--part" => {
                 part = Some(run::part_named(&words.next().ok_or("--part wants K/N")?)?);
             }
@@ -127,6 +151,23 @@ fn command() -> Result<bool, String> {
             name => names.push(name.to_owned()),
         }
     }
+    if (device.is_some() || from.is_some() || going_on || limit.is_some()) && verb != "check" {
+        return Err(format!(
+            "{verb} takes no --device, --from, --go-on or --limit"
+        ));
+    }
+    if limit.is_some() && !going_on {
+        return Err("--limit bounds the cases of --go-on".to_owned());
+    }
+    if verb == "check" && (on.is_some() || alone || built || passes != 1) {
+        return Err(format!(
+            "{verb} runs each case once on Metal: it takes no --cpu, --gpu, --runs, --alone or --built"
+        ));
+    }
+    if verb == "record" {
+        metal2vulkan_conformance::metal_tools::apples_own()?;
+    }
+    let venues = on.unwrap_or(Venues::Gpu);
     if verb == "vary" {
         let [table, number] = &names[..] else {
             return Err("vary wants a table and a row's number".to_owned());
@@ -146,6 +187,13 @@ fn command() -> Result<bool, String> {
     }
     if let Some(part) = part {
         cases = run::part_of(cases, part);
+    }
+    // Of the part, so that a run of one goes on with its own cases.
+    if let Some(from) = from {
+        cases = run::from_on(cases, &from)?;
+    }
+    if verb == "check" && cases.is_empty() {
+        return Err("no case is selected, so nothing is checked".to_owned());
     }
     match verb.as_str() {
         "cases" => {
@@ -216,7 +264,10 @@ fn command() -> Result<bool, String> {
                     println!("not what it lacked: {why}");
                 }
             }
-            if unexpected.is_empty() && lacked.is_empty() && steady {
+            // The cases the host held a translation of up, which fail the run where they are many.
+            let late = metal2vulkan_conformance::late::lines(report.late_cases());
+            let few = metal2vulkan_conformance::late::few(report.late_cases());
+            if unexpected.is_empty() && lacked.is_empty() && steady && few {
                 let expected = ledger
                     .iter()
                     .filter(|known| {
@@ -232,7 +283,7 @@ fn command() -> Result<bool, String> {
                          expects on this venue, each one a bug with a todo behind it"
                     );
                 }
-                print!("{lost}");
+                print!("{lost}{late}");
                 return Ok(true);
             }
             // Grouped by what each is, each group under its count: a gap with no row for this
@@ -273,16 +324,21 @@ fn command() -> Result<bool, String> {
                     println!("{row}");
                 }
             }
-            print!("{lost}");
+            print!("{lost}{late}");
             Ok(false)
         }
+        "check" if going_on => {
+            let limit = limit.unwrap_or(metal2vulkan_conformance::go_on::LIMIT);
+            run::check_going_on(device.as_deref(), &cases, limit)
+        }
+        "check" => run::check(device.as_deref(), &cases),
         "repeat" => {
             let repeats = metal2vulkan_conformance::repeat::repeat(venues, &names)?;
             print!("{}", repeats.render());
             Ok(repeats.is_steady())
         }
         other => Err(format!(
-            "unknown command {other}: expected record, replay, repeat, vary, times or cases"
+            "unknown command {other}: expected record, replay, repeat, check, vary or cases"
         )),
     }
 }

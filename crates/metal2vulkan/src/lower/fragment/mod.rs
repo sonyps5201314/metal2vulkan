@@ -60,7 +60,7 @@ pub(crate) use color::{input_texel, plan_fetch, texture_decl};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
+use crate::air::abi::{AbiInt, Builtin, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, Fragment};
 use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
@@ -160,6 +160,19 @@ impl FamilyStrategy for FragmentStrategy {
     }
 }
 
+/// Where the image of a color attachment read in place holds the alpha a read of the attachment
+/// gives (`FragmentPlan::in_place_colors`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldAlpha {
+    /// In its alpha lane.
+    Own,
+    /// In red alone, the other lanes of the read zero (`ColorForm::Rotated::alpha_in_red`).
+    Red,
+    /// Nowhere: its alpha lane holds an RGBX format's X, and the read gives one
+    /// (`ColorForm::XChannel`).
+    One,
+}
+
 /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FragmentPlan {
@@ -196,10 +209,9 @@ pub struct FragmentPlan {
     pub plane_fetches: BTreeSet<u32>,
     /// The colors of `texture_fetches` the function reads in place through their input
     /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
-    /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
-    /// (`ColorForm::Rotated::alpha_in_red`), which the read moves to alpha itself, as the
-    /// element's view's components do.
-    pub in_place_colors: BTreeMap<u32, bool>,
+    /// `color`), each with where its image holds Metal's alpha, which the read puts in the alpha
+    /// lane itself, as the element's view's components do.
+    pub in_place_colors: BTreeMap<u32, HeldAlpha>,
     /// Every input attachment the function declares, by color, with its image's numeric class:
     /// those of `in_place_colors` and those its in-place texture slots may read
     /// (`TexturePlan::in_place`), whose variables the texture family declares (`input`).
@@ -268,9 +280,10 @@ impl FragmentPlan {
     /// The function declares `discarded`: a predicated site, or inside an interlocked body a
     /// terminate-form site (which records the discard and returns to the entry) or a depth output
     /// (whose returns record a positive NaN) or the private alpha test (whose returns record its
-    /// failure).
+    /// failure), or a loop over the covered samples with a pass that may be discarded.
     pub fn records_discards(&self) -> bool {
         self.predicated()
+            || self.coverage.is_some_and(CoveragePlan::records_discards)
             || (self.interlock.is_some()
                 && (self.depth_output
                     || self.alpha_test
@@ -496,9 +509,30 @@ pub fn loops_samples(cx: &SelectCx<'_>) -> bool {
     cx.families.fragment.coverage.is_some_and(|c| c.looped)
 }
 
+/// Whether the function reads builtin `builtin`.
+pub(crate) fn reads(cx: &SelectCx<'_>, builtin: Builtin) -> bool {
+    (cx.entry.ep.params.iter())
+        .any(|b| b.role == ParamRole::Builtin(builtin) && coverage::arg_used(cx.body, b.param))
+}
+
 /// [`loops_samples`], of the plan.
 pub(crate) fn loops(plan: &Plan) -> bool {
     plan.families.fragment.coverage.is_some_and(|c| c.looped)
+}
+
+/// Whether the function loops over its covered samples and discards, so that the loop writes the
+/// samples it keeps.
+pub(crate) fn loop_discards(cx: &SelectCx<'_>) -> bool {
+    cx.families
+        .fragment
+        .coverage
+        .is_some_and(|c| c.looped && c.discards)
+}
+
+/// Whether the body is a pass over one covered sample that may be discarded: its return then
+/// stores the outputs where it was not (`CoveragePlan::records_discards`).
+pub(crate) fn passes_may_be_discarded(plan: &Plan) -> bool {
+    (plan.families.fragment.coverage).is_some_and(CoveragePlan::records_discards)
 }
 
 /// The work before the body, in the function's first block: the reads hoisted there.
@@ -650,7 +684,7 @@ pub fn is_helper(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<S
     };
     let p = fb.module().global_value(helper)?;
     let h = fb.load(p, MemAccess::default())?;
-    if !fp.predicated() {
+    if !fp.predicated() && !passes_may_be_discarded(cx.plan) {
         return Ok(h);
     }
     let Some(discarded) = cx.decl.families.fragment.discarded else {
@@ -675,10 +709,11 @@ pub fn not_discarded(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResu
 
 /// Emit the entry's return terminator after `stage_io::emit_return` stored the outputs: a
 /// predicated discard kills a discarded invocation, which drops its outputs. An interlocked body
-/// only returns; its caller kills after the critical section.
+/// only returns; its caller kills after the critical section. A pass over one covered sample only
+/// returns too: a kill would end every sample's.
 pub fn emit_return(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     let fp = &cx.plan.families.fragment;
-    if fp.interlock.is_none() && fp.predicated() {
+    if fp.predicated() && fp.return_kill().is_some() {
         let Some(g) = cx.decl.families.fragment.discarded else {
             return Err(cx.fail("a predicated discard without its predicate"));
         };
@@ -695,17 +730,17 @@ pub fn emit_return(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult
 /// body; End; if discarded { kill }; return`; and for a function looping over its covered samples,
 /// where it is a new function that runs `body` once per covered sample (`coverage`).
 pub fn wrap_entry(
+    cx: &mut EmitCx<'_>,
     mb: &mut ModuleBuilder,
-    plan: &Plan,
-    decls: &FamilyDecls,
     body: FuncId,
 ) -> Result<FuncId, Error> {
+    let (plan, decls) = (cx.plan, &cx.decl.families);
     let fp = &plan.families.fragment;
     let decl = &decls.fragment;
     let looped = fp.coverage.is_some_and(|c| c.looped);
     match (fp.interlock, looped) {
         (None, false) => return Ok(body),
-        (None, true) => return coverage::wrap(mb, plan, decls, body),
+        (None, true) => return coverage::wrap(cx, mb, body),
         (Some(_), true) => {
             return Err(crate::error::invariant(
                 "an interlocked function looping over its covered samples",
@@ -830,10 +865,34 @@ fn sample_position(
     fb: &mut FunctionBuilder<'_>,
     index: SValue,
 ) -> BResult<SValue> {
-    let k = |fb: &mut FunctionBuilder<'_>, n: u32| fb.u32_value(n);
     let f32_ = fb.f32_ty()?;
-    let words = cx.push_field(fb, PushField::SamplePositions)?;
-    let words = fb.composite_extract(words, &[0])?;
+    let positions = cx.push_field(fb, PushField::SamplePositions)?;
+    let (sixteenths, byte) = sample_sixteenths(fb, positions, index)?;
+    let sixteenth = Form {
+        held: Held::Float(FloatFmt::F32),
+        lanes: 1,
+    };
+    let sixteenth = ops::fsplat(fb, sixteenth, 0.0625)?;
+    let mut lanes = Vec::with_capacity(2);
+    for lane in sixteenths {
+        let units = fb.binary(BinOp::BitwiseAnd, lane, byte)?;
+        let units = fb.convert(ConvOp::ConvertUToF, units, f32_)?;
+        lanes.push(fb.binary(BinOp::FMul, units, sixteenth)?);
+    }
+    let v2 = fb.module().ty(SType::Vector { elem: f32_, len: 2 })?;
+    fb.composite_construct(v2, &lanes)
+}
+
+/// The `x` and `y` of sample `index` of the pass, a `u32`, in sixteenths of a pixel from its
+/// upper-left corner, each the low byte of a `u32`, and the mask of that byte, from `positions`,
+/// the value of `PushField::SamplePositions` ([`sample_position`]).
+pub(crate) fn sample_sixteenths(
+    fb: &mut FunctionBuilder<'_>,
+    positions: SValue,
+    index: SValue,
+) -> BResult<([SValue; 2], SValue)> {
+    let k = |fb: &mut FunctionBuilder<'_>, n: u32| fb.u32_value(n);
+    let words = fb.composite_extract(positions, &[0])?;
     let (one, three, seven) = (k(fb, 1)?, k(fb, 3)?, k(fb, 7)?);
     let index = fb.binary(BinOp::BitwiseAnd, index, seven)?;
     let word = fb.binary(BinOp::ShiftRightLogical, index, one)?;
@@ -845,19 +904,7 @@ fn sample_position(
     let eight = fb.binary(BinOp::ShiftLeftLogical, one, three)?;
     let y = fb.binary(BinOp::ShiftRightLogical, sample, eight)?;
     let byte = k(fb, 0xff)?;
-    let sixteenth = Form {
-        held: Held::Float(FloatFmt::F32),
-        lanes: 1,
-    };
-    let sixteenth = ops::fsplat(fb, sixteenth, 0.0625)?;
-    let mut lanes = Vec::with_capacity(2);
-    for lane in [sample, y] {
-        let units = fb.binary(BinOp::BitwiseAnd, lane, byte)?;
-        let units = fb.convert(ConvOp::ConvertUToF, units, f32_)?;
-        lanes.push(fb.binary(BinOp::FMul, units, sixteenth)?);
-    }
-    let v2 = fb.module().ty(SType::Vector { elem: f32_, len: 2 })?;
-    fb.composite_construct(v2, &lanes)
+    Ok(([sample, y], byte))
 }
 
 /// Emit strategy `s` of instruction `at` into the open block.

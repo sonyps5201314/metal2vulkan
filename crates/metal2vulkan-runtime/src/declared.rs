@@ -66,6 +66,9 @@ pub(crate) struct DeclaredResources {
     pub(crate) samples_away: bool,
     /// Whether a command looks at the declarations' heap placements.
     pub(crate) apart: Apart,
+    /// How many of the declarations, from the first, have their textures' levels named
+    /// ([`DeclaredResources::name_levels`]).
+    named: usize,
 }
 
 /// What few encoders have of declarations.
@@ -172,6 +175,46 @@ impl DeclaredResources {
             each,
             rare: from.rare.clone(),
             ..*from
+        }
+    }
+
+    /// What an execution left for the commit (`crate::deferred`) takes of them: what the kernels it
+    /// runs ask of a texture they reach through a handle, its storage alias and its levels' table
+    /// entry, and whether the host reads what they write.
+    pub(crate) fn left(&self) -> DeclaredResources {
+        // Every field is named, with no `..`: the runtime does not compile with a new one until it is
+        // said here whether such an execution takes it.
+        let DeclaredResources {
+            each,
+            host_write,
+            alias_write,
+            // Its place among `each`, and the indirect command buffers its kernels may write: an
+            // execution of theirs behind it is recorded by then, without what they encode, so a
+            // kernel that encodes is refused there.
+            rare: _,
+            // The accesses: everything before the execution and behind it waits at the barriers of
+            // the segment left for it.
+            writes: _,
+            apart: _,
+            // No execution is left while one of these holds, or while a texture over a Managed
+            // buffer's device copy lives (`ComputeCommandEncoder::may_defer`).
+            unstored_write: _,
+            copied: _,
+            samples_away: _,
+            managed: _,
+            images: _,
+            // Counted again: a texture whose levels are named already is passed over.
+            named: _,
+        } = self;
+        let leveled = |(ids, _, texture, ..): &Declared| {
+            let texture = texture.as_ref().filter(|texture| texture.stores_levels())?;
+            Some((*ids, Access::Read, Some(texture.clone()), None, None))
+        };
+        DeclaredResources {
+            each: each.iter().filter_map(leveled).collect(),
+            host_write: *host_write,
+            alias_write: *alias_write,
+            ..DeclaredResources::default()
         }
     }
 
@@ -361,6 +404,21 @@ impl DeclaredResources {
             changed: more,
             managed,
         }))
+    }
+
+    /// Names the levels of each texture declared in the textures' level table
+    /// ([`TextureObject::name_levels`]), for a function that reads or writes a storage texture
+    /// through a handle at a level other than the constant 0: of those declared since the last call.
+    ///
+    /// Err: as [`TextureObject::name_levels`]; the next call begins at the texture it met.
+    pub(crate) fn name_levels(&mut self) -> Result<(), Error> {
+        while let Some((_, _, texture, ..)) = self.each.get(self.named) {
+            if let Some(texture) = texture {
+                texture.name_levels()?;
+            }
+            self.named += 1;
+        }
+        Ok(())
     }
 
     /// Declares `one`, whose access already adds to the declarations where `changed`: whether they

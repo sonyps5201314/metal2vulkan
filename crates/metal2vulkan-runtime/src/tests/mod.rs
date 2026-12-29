@@ -16,6 +16,7 @@ mod attachment_after_reads;
 mod attachment_views;
 mod away_ranges;
 mod barycentrics;
+mod beside_depth_reads;
 mod beside_reads;
 mod bicubic;
 mod bicubic_draw;
@@ -29,10 +30,14 @@ mod border;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod budget;
 mod buffer_accesses;
+mod buffer_blocks;
+mod buffer_makes;
 mod cache;
 mod capture_replay;
+mod changed_between;
 mod choice;
 mod chosen_handles;
+mod chosen_states;
 mod chroma_makes;
 mod chroma_pairs;
 mod chroma_time;
@@ -54,6 +59,8 @@ mod copies_of_two_bytes;
 mod copy_cause;
 mod copy_out;
 mod copy_over;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod counter_sums;
 mod cube_reads;
 mod cube_views;
 mod d3d11;
@@ -61,6 +68,8 @@ mod d3d11_reads;
 mod deep_threadgroups;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_copies;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_levels;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_planes;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -70,6 +79,9 @@ mod depth_stencil_route;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_zeros;
 mod device;
+mod device_dma_buf;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod differences_held_at_zero;
 mod disjoint_overs;
 mod dispatch_tiles;
 mod dma_buf_modifier;
@@ -115,7 +127,11 @@ mod free_windows;
 mod function_tables;
 mod gpu_span;
 mod half_fma;
+mod half_rounding;
 mod half_simd_reductions;
+mod handed_back;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod handle_levels;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod handler_lines;
 mod hazard;
@@ -144,22 +160,29 @@ mod instances;
 mod interleave;
 mod interpolation;
 mod interpolation_exact;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod joins_left_empty;
 mod kept;
+mod kept_alpha;
 mod kept_libraries;
 mod kernel_map;
 mod kernel_variants;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod kernels;
 mod large;
+mod large_overs;
 mod last_used;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod late_ends;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod later;
 mod later_attachment_reads;
 mod later_cells;
 mod layer_reads;
 mod layered;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod layouts;
+mod level_queries;
 mod library_parts;
 mod line_bytes;
 mod line_first_draw;
@@ -170,6 +193,8 @@ mod loaded_pointer_ends;
 mod lock_spread;
 #[cfg(m2v_gpu)]
 mod locks;
+mod loop_regions;
+mod loops;
 mod lost_progress;
 mod lost_writes;
 mod lowered;
@@ -182,12 +207,14 @@ mod managed_settle;
 mod memory;
 mod memory_after_reads;
 mod memoryless;
+mod mesh_commands;
 mod mesh_draw;
 mod mesh_state;
 mod min_lod;
 mod mipmaps;
 mod mismatched_varyings;
 mod moltenvk_semaphores;
+mod moments;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod moves_within_a_buffer;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -238,6 +265,7 @@ mod pass_barriers;
 mod pass_counts;
 mod pass_cut;
 mod pass_join;
+mod passes_apart;
 mod past;
 mod patch;
 mod payload_flags;
@@ -252,6 +280,7 @@ mod point_size_note;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod pointers_before_an_address;
 mod pool_reach;
+mod powr_of_zero_and_below;
 mod present;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod primitive_restart;
@@ -297,6 +326,7 @@ mod rows_attend;
 mod sample_interpolation;
 mod sample_positions;
 mod sampler;
+mod sampler_biases;
 mod sampling;
 mod set_pools;
 mod set_reuse;
@@ -321,7 +351,10 @@ mod staging;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod stands;
 mod state_answers;
+mod state_ids;
 mod stencil_export;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod stencil_over_freed;
 mod storage_alias;
 mod storage_element;
 mod storage_levels;
@@ -335,6 +368,8 @@ mod surface_modifiers;
 mod suspend;
 mod swizzle;
 mod take_split;
+mod taken_bytes;
+mod target_barriers;
 mod texture;
 mod texture_accesses;
 mod texture_buffer_views;
@@ -358,6 +393,7 @@ mod unattached_colors;
 mod unfreed;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod unit_waits;
+mod unnamed_types;
 mod unrasterized_any_pass;
 mod unsubmitted;
 mod upload;
@@ -370,11 +406,15 @@ mod view;
 mod view_loop_reads;
 mod viewports;
 mod visibility;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod walked_structures;
 mod wg_lattice;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod whole_copy_in;
 mod whole_surfaces;
 mod wide_lines;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod widened_shifts;
 mod word_sums;
 mod word_targets;
 mod write_after_read;

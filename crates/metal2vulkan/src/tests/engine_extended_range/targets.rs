@@ -13,7 +13,7 @@
 //!   under a full mask and of none under an empty one, no blend, and both modules pass L3.
 //! - A blended attachment the function does not write (no fragment function) links with no blend
 //!   and an empty mask, as Metal leaves an unwritten attachment; one it writes is refused
-//!   `NotImplemented(Format)` on every device (`lower::fragment::fetch::codes_round_the_tile`;
+//!   `NotImplemented(Format)` on every device (`lower::fragment::fetch`;
 //!   a padded form's blend is `engine_padded_blends`'). A mask of some of a padded format's
 //!   channels is its raw words'.
 //!   The two-plane `_sRGB` twin's mask of its three color codes alone is its color word's, of alpha
@@ -1616,6 +1616,42 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
         let b2 = g2.color_attachments[0].unwrap().blend.is_some();
         assert_eq!((g2.alpha_to_one, b2), (true, native));
         check_words_valid(&relocate(&f2, &l2.table).unwrap(), &f2.requirements, p).unwrap();
+    }
+}
+
+/// A blend of an `RGBX32Float` attachment is the device's own, or refused where the device blends no
+/// `R32G32B32A32_SFLOAT`. The function's own blend, which `RGBA32Float` takes there, would read the
+/// attachment's fourth channel as the destination's alpha, and that channel holds the bits of green.
+#[test]
+fn an_rgbx32_float_blend_is_the_devices_own_or_refused() {
+    let bc = fixture();
+    for native in [true, false] {
+        let mut desc = r32_description(true, true, false);
+        if !native {
+            let format = vk::Format::R32G32B32A32_SFLOAT;
+            let properties = desc.formats.formats.get_mut(&format).unwrap();
+            properties.optimal_tiling = properties
+                .optimal_tiling
+                .difference(vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
+        }
+        let device = crate::device::Device::from_queries(desc).unwrap();
+        let p = device.profile();
+        let blended = |pf| pipeline_of(pf, ColorWriteMask::ALL, true);
+        let shaders = |pf| fragment_inputs(&blended(pf), p).held(0).blends_float();
+        assert_eq!(shaders(PixelFormat::RGBA32Float), !native);
+        assert!(!shaders(PixelFormat::RGBX32Float));
+        let r = blended(PixelFormat::RGBX32Float);
+        let v = compile(&bc, "rt6_fill_vertex", p).unwrap();
+        let f = compile_with(&bc, "rt6_fill_rgba32float", p, &fragment_inputs(&r, p)).unwrap();
+        assert!(f.interface.in_place_colors.is_empty());
+        match (native, link(&[&v, &f], &render(&r), p)) {
+            (true, Ok(linked)) => {
+                let color = linked.graphics.unwrap().color_attachments[0].unwrap();
+                assert!(color.blend.is_some());
+            }
+            (false, Err(Error::Unsupported(u))) => assert_eq!(u.feature, Feature::Format),
+            (_, other) => panic!("native {native}: {:?}", other.map(|_| ())),
+        }
     }
 }
 

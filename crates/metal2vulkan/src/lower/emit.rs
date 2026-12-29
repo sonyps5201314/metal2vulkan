@@ -108,6 +108,7 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
     mb.set_quantize_form(plan.families.arith.quantize);
     mb.set_native_half(plan.families.arith.native_half);
     mb.set_native_half_nans(plan.families.arith.native_half_nans);
+    mb.set_half_signs(plan.families.arith.half_signs);
     mb.set_sixteen_bit_half(plan.families.arith.sixteen_bit_half);
     // An object or mesh entry calls the walked body: the body reads each builtin input through
     // the copy the entry stores (`mesh::wrap_entry`).
@@ -387,6 +388,13 @@ impl<'a> EmitCx<'a> {
     fn begin_hooks(&mut self, fb: &FunctionBuilder<'_>) -> BResult<()> {
         self.entry_block = fb.entry_block();
         Ok(())
+    }
+
+    /// Open `fb`, a new function of the module ([`EmitCx::for_new_function`]) that reads a push
+    /// field before it calls the body: each field loaded in its first block, as in the body's.
+    pub(crate) fn open_wrapper(&mut self, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+        self.begin_hooks(fb)?;
+        self.load_push_fields(fb)
     }
 
     /// Record the open block as the one what the invocation draws is found in.
@@ -807,12 +815,15 @@ impl<'a> EmitCx<'a> {
     }
 
     /// Push field `field` as the push block or the stage's `ArgumentTable` holds it, whatever the
-    /// function derives it from ([`EmitCx::derives`]).
+    /// function derives it from ([`EmitCx::derives`]); a mesh command's region, as its record does.
     pub(crate) fn held_push_field(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
         field: PushField,
     ) -> BResult<SValue> {
+        if field == PushField::DispatchRegion && stage_io::record::reads_mesh_region(self) {
+            return stage_io::record::mesh_region(self, fb);
+        }
         let member = self.decl.push.iter().find(|m| m.field == field).copied();
         let (Some(member), Some(g)) = (member, self.decl.push_global) else {
             // A field the push block does not hold is in the stage's `ArgumentTable`, which the
@@ -933,8 +944,8 @@ type BlockValues = BTreeMap<u32, Vec<ValueId>>;
 /// every demoted value an instruction of the block uses, and every demoted incoming value of a
 /// successor's phi on the edge from the block (the parallel copy reads it there), except values
 /// the block defines itself. Each import is listed once per block. What an instruction or a copy
-/// reads is `FamilyPlans::reads` and `FamilyPlans::incoming_reads` (an index extension's narrow
-/// operand; the value a forwarding `extractvalue` forwards; a member-wise phi's members): the hooks
+/// reads is `FamilyPlans::reads` and `FamilyPlans::incoming_read` (an index extension's narrow
+/// operand; the value a forwarding `extractvalue` forwards): the hooks
 /// `select` computes the block-crossing values with.
 fn block_values(
     body: &Body,
@@ -987,8 +998,7 @@ fn block_values(
                     phis.entry(b.raw()).or_default().push(v);
                 }
                 for (v, from) in incoming.iter() {
-                    families
-                        .incoming_reads(body, values, (id, *v, *from), |r| import(from.raw(), r));
+                    import(from.raw(), families.incoming_read(body, *v));
                 }
                 continue;
             }
@@ -1161,26 +1171,10 @@ impl<'a> Emitter<'a> {
                     continue;
                 };
                 if reload {
-                    let mut reads: Vec<ValueId> = Vec::new();
-                    self.cx
-                        .plan
-                        .families
-                        .incoming_reads(body, values, (sid, *val, b), |r| {
-                            if let (Value::Inst(_), Some(id)) = (r, values.id(r)) {
-                                reads.push(id);
-                            }
-                        });
-                    for r in reads {
-                        self.ensure(fb, r)?;
+                    let read = self.cx.plan.families.incoming_read(body, *val);
+                    if let (Value::Inst(_), Some(id)) = (read, values.id(read)) {
+                        self.ensure(fb, id)?;
                     }
-                }
-                // A member-wise phi's value is assembled from its incoming aggregate's members.
-                if arith::aggregate::incoming(&self.cx.plan.families.arith, sid, b).is_some() {
-                    let Some(x) = arith::aggregate::emit_incoming(&mut self.cx, fb, sid, b)? else {
-                        return Err(self.cx.fail("a member-wise phi without its assembly"));
-                    };
-                    copies.insert(var, x);
-                    continue;
                 }
                 let Some(src) = values.id(*val) else {
                     return Err(self.cx.fail("a phi operand out of range"));
@@ -1594,7 +1588,22 @@ impl CodeEmitter for Emitter<'_> {
     }
 
     fn on_return(&mut self, v: Option<ValueId>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-        stage_io::emit_return(&mut self.cx, fb, v)?;
+        if fragment::passes_may_be_discarded(self.cx.plan) {
+            // One sample's pass that was discarded stores nothing, so the outputs the last live
+            // pass stored stand.
+            let live = fragment::not_discarded(&mut self.cx, fb)?;
+            let mark = self.cx.mark();
+            let store: ArmFn<'_, &mut Self> = Box::new(move |fb, em| {
+                em.cx.on_spine(fb);
+                stage_io::emit_return(&mut em.cx, fb, v)?;
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            });
+            fb.if_(&mut &mut *self, live, store, None)?;
+            self.cx.unwind(mark);
+            self.cx.on_spine(fb);
+        } else {
+            stage_io::emit_return(&mut self.cx, fb, v)?;
+        }
         fragment::emit_return(&mut self.cx, fb)
     }
 }
@@ -1615,6 +1624,9 @@ pub struct Emitted {
     /// The ledger bytes charged for the module as its builder grew: they go when serialization
     /// consumes it.
     pub held: usize,
+    /// The module's roundings to `half` by integer arithmetic, and their words past the plan's
+    /// estimates (`ModuleBuilder::integer_halves`).
+    pub integer_halves: (u32, u64),
 }
 
 /// Structurize and emit `e` under `plan` into a finalized module with P9 applied.
@@ -1719,7 +1731,14 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         // critical section of a new entry function, and the body of a function looping over its
         // covered samples once per sample from a new entry function; otherwise the body is the
         // entry.
-        let func = fragment::wrap_entry(&mut mb, plan, &decl.families, func)?;
+        let mut wrapper = em.cx.for_new_function();
+        let func = match (
+            fragment::wrap_entry(&mut wrapper, &mut mb, func),
+            wrapper.fault.take(),
+        ) {
+            (_, Some(fault)) => return Err(fault),
+            (r, None) => r?,
+        };
         let model = match plan.stage {
             Stage::Kernel => ExecModel::GLCompute,
             // A post-tessellation vertex function.
@@ -1737,6 +1756,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         mb.subgroup(plan.subgroup);
         // The lowering's offers outlive the builder; charged until weighed.
         let offers = mb.offers().to_vec();
+        let integer_halves = mb.integer_halves();
         let module = mb.finalize()?;
         m.charge(std::mem::size_of_val(offers.as_slice()))?;
         let emitted = Emitted {
@@ -1745,6 +1765,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
             fence_words,
             block_lines,
             held: held.charged(),
+            integer_halves,
         };
         Ok((emitted, offers))
     })();

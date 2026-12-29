@@ -19,6 +19,11 @@
 //! queue has room for it ([`Awaits::Room`]): a signal staged is one its waiters take as submitted.
 //! One that waits on a semaphore leads a new group, the one held going first.
 //!
+//! A command buffer with commands the CPU can name only once the GPU has run those before them
+//! (`crate::later`) is held at their segment as at an event's wait, until its own part before it,
+//! which ends its group, is seen complete ([`Awaits::Part`]). The thread then records them, with the
+//! work lock let go.
+//!
 //! A group is one submission with one signal of the progress semaphore, or, past [`GROUP_RUN`] as
 //! it goes, member by member one a member; its queue counts it one submission in flight. Uploads
 //! the host waits for that go with a group ([`Work::flush`]) end a batch of their own ahead of the
@@ -63,12 +68,13 @@ use crate::complete::{self, Told};
 use crate::counters::{home_moves, Counters, Gauge, Metric};
 use crate::device::{lock, Core};
 use crate::either;
-use crate::error::Error;
+use crate::error::{Error, Refusal};
 use crate::event::EventInner;
 use crate::fault::{self, LossMetBy, Timed};
 use crate::fill;
 use crate::floor::DriverBug;
 use crate::handed::{self, Hand, Handed, Owed};
+use crate::later;
 use crate::memory::{Block, BlockId, Due, Loose, Pass, Wake, QUIET_NANOS};
 use crate::over::{self, Leans, PrivateOvers, Sides};
 use crate::queue::QueueInner;
@@ -806,13 +812,14 @@ impl Upload {
     /// ([`Restoring`]), which may discard the bytes under them (Vulkan 1.4, section 7.1.1: "If the
     /// old layout is VK_IMAGE_LAYOUT_UNDEFINED, the contents of that range may be discarded"):
     /// a barrier from every earlier command's writes, those of earlier submissions on the one
-    /// queue among them, to the saves; each range's save into its block; one barrier with every
-    /// image's move, after the saves' reads, that makes the saves' writes visible to the
-    /// write-backs; each range's write-back, a barrier between each two, as two imports of the
-    /// same pages may meet; and a barrier from the write-backs to every later command and the
-    /// host. Each copy counts as an over-copy of host memory ([`Counters::over_copied`]), and the
-    /// upload holds each block until it retires. Nothing of the consumer's runs between a save and
-    /// its write-back: they are in this one command buffer. Answers how many barriers it recorded.
+    /// queue among them, to the saves; the save of each image's texels into its block; one
+    /// barrier with every image's move, after the saves' reads, that makes the saves' writes
+    /// visible to the write-backs; each image's write-back, of its texels alone, a barrier
+    /// between each two, as two imports of the same pages may meet; and a barrier from the
+    /// write-backs to every later command and the host. Each copy counts as an over-copy of host
+    /// memory ([`Counters::over_copied`]), and the upload holds each block until it retires.
+    /// Nothing of the consumer's runs between a save and its write-back: they are in this one
+    /// command buffer. Answers how many barriers it recorded.
     fn restore(&mut self, core: &Core, restored: &[&Homing]) -> u64 {
         let restores: Vec<&Restoring> = (restored.iter())
             .filter_map(|home| home.restore.as_ref())
@@ -844,17 +851,14 @@ impl Upload {
             recorded.set(recorded.get() + 1);
         };
         let copy = |from: (vk::Buffer, u64), to: (vk::Buffer, u64), restore: &Restoring| {
-            let region = [vk::BufferCopy {
-                src_offset: from.1,
-                dst_offset: to.1,
-                size: restore.size,
-            }];
-            // SAFETY: as above; the import's buffer spans its memory, which holds the range, and
-            // the block holds `size` bytes, both held by the upload.
-            unsafe { device.cmd_copy_buffer(command, from.0, to.0, &region) };
+            let regions = restore.rows.regions(from.1, to.1);
+            // SAFETY: as above; the import's buffer spans its memory, which holds the texels, and
+            // the block holds their span, both held by the upload; no two rows overlap, the pitch
+            // being at least a row's bytes.
+            unsafe { device.cmd_copy_buffer(command, from.0, to.0, &regions) };
             // An image in place over the import: none of its own.
             let (class, kind) = (Some(restore.class), restore.kind);
-            (core.counters).over_copied(restore.size, true, class, kind);
+            (core.counters).over_copied(restore.rows.len(), true, class, kind);
         };
         let copy_writes = (Stage::COPY, Access::TRANSFER_WRITE);
         barrier(
@@ -872,6 +876,16 @@ impl Upload {
             copy_writes,
             (Stage::COPY, Access::TRANSFER_READ | Access::TRANSFER_WRITE),
         );
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some((size, word)) = *crate::device::lock(&core.stands.written_in_a_restore) {
+            let filled = (Stage::CLEAR, Access::TRANSFER_WRITE);
+            barrier(&[], copy_writes, filled);
+            for restore in &restores {
+                // SAFETY: as above; the test names bytes of the one import it restores over.
+                unsafe { device.cmd_fill_buffer(command, restore.buffer, 0, size, word) };
+            }
+            barrier(&[], filled, copy_writes);
+        }
         for (at, restore) in restores.iter().enumerate() {
             if at > 0 {
                 barrier(&[], copy_writes, copy_writes);
@@ -1119,8 +1133,6 @@ pub(crate) struct Staged {
     /// The segment's copies that go ahead of `before` and `command` (`crate::joined`), with them or
     /// not at all.
     pub(crate) ahead: Option<vk::CommandBufferSubmitInfo<'static>>,
-    /// The segment copies into a texture with a depth aspect (`Segment::depth_copied`).
-    pub(crate) depth_copied: bool,
     pub(crate) signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
     pub(crate) segment: Option<(u64, usize)>,
     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
@@ -1185,27 +1197,14 @@ impl Info<'_> {
 /// The submit infos of a submission's segments, in order: a segment that waits on nothing joins
 /// the info before it where that one signals nothing, so only a signal, or a wait (a sparse
 /// bind's, or an `acquire_drawable` binary semaphore wait), starts a
-/// new one, and a segment that copies into a texture with a depth aspect where a command buffer
-/// goes before it in the info. The GPU runs the command buffers of one info in order, as it runs
+/// new one. The GPU runs the command buffers of one info in order, as it runs
 /// those of consecutive infos, and a driver may pay for each info: the UHD 630's paid about 160 us
 /// apiece, measured with a probe build of the runtime.
-///
-/// NVIDIA's driver (620.85.02 on an RTX 3090, 615.71.09 on an RTX 5080 Laptop GPU) tests a draw
-/// against the coarse depth an earlier command buffer of the same info left, by a clear, a load
-/// operation's clear or a draw, where the draw's own command buffer copied over that depth first:
-/// the draw loses the pixels the copied depths pass, and the depths read back right. No barrier,
-/// layout or image flag cures it. Right are the copy in the earlier writer's command buffer, a
-/// draw in a command buffer after the copy's, so that an upload, which draws nothing, needs no
-/// info of its own, and the copy in a later info of the same call.
 pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
     let mut infos: Vec<Info<'_>> = Vec::with_capacity(1);
     for staged in segments {
         match infos.last_mut() {
-            Some(last)
-                if staged.waits.is_empty()
-                    && last.signals.is_empty()
-                    && !(staged.depth_copied && !last.commands.is_empty()) =>
-            {
+            Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
                 last.commands.extend(staged.commands());
                 last.signals = &staged.signals;
             }
@@ -1246,7 +1245,7 @@ fn scheduled(
         cb.queue.in_line.store(true, Ordering::Release);
     }
     cb.scheduled(now, told, cause);
-    told.then(|| Told::Scheduled(Arc::clone(cb), handlers))
+    told.then(|| Told(Arc::clone(cb), handlers))
 }
 
 /// [`scheduled`] as `cb` joins a submission or a held group, `spent` being what its queue and the
@@ -1272,6 +1271,8 @@ enum Step {
     Staged,
     /// The group of the FIFO at this index goes now.
     Goes(usize),
+    /// The next segment of the FIFO's head at this index is to be recorded now (`crate::later`).
+    Records(usize),
 }
 
 impl Work {
@@ -1635,7 +1636,7 @@ impl Work {
     /// the lock.
     ///
     /// Err: [`Error::Quiesced`]; [`Error::Vulkan`] with `VK_ERROR_DEVICE_LOST` where the device is
-    /// lost while the call waits.
+    /// lost while the call waits; [`Refusal::WaitOnOwnThread`] on the submit thread, for the wait.
     fn room(&self, core: &Core) -> Result<MutexGuard<'_, WorkState>, Error> {
         let mut state = self.lock();
         loop {
@@ -1819,7 +1820,8 @@ impl Work {
     /// caller passes the stage to [`upload`](Self::upload).
     ///
     /// Err: [`Error::Quiesced`]; what making the first region can return; [`Error::Vulkan`] with
-    /// `VK_ERROR_DEVICE_LOST` where the device is lost while the call waits.
+    /// `VK_ERROR_DEVICE_LOST` where the device is lost while the call waits;
+    /// [`Refusal::WaitOnOwnThread`] on the submit thread where the call would wait.
     pub(crate) fn stage(&self, core: &Core, len: u64, read: bool) -> Result<Stage, Error> {
         debug_assert!(len <= BAND_LEN, "a band of {len} bytes");
         // Counted, at the time now, before the staging lock is taken (the lock order,
@@ -1901,6 +1903,9 @@ impl Work {
                 // Other calls finish writing or reading every region's oldest span: a release
                 // wakes this one.
                 (None, false) => {
+                    if crate::device::on_submit_thread(core) {
+                        return Err(Error::Refused(Refusal::WaitOnOwnThread));
+                    }
                     if staging.lost {
                         return Err(Error::Vulkan {
                             call: "vkWaitSemaphores",
@@ -2947,7 +2952,7 @@ impl WorkState {
         for index in 0..self.fifos.len() {
             let wait = match self.awaits(&self.fifos[index]) {
                 Awaits::Event(wait) => wait,
-                Awaits::Commit | Awaits::Room | Awaits::Nothing => continue,
+                Awaits::Commit | Awaits::Part(_) | Awaits::Room | Awaits::Nothing => continue,
             };
             let fifo = &mut self.fifos[index];
             let at = fifo.head().map(|head| (head.seq, head.next));
@@ -3011,7 +3016,7 @@ impl WorkState {
         let mut best: Option<(usize, bool, u64)> = None;
         for (index, fifo) in self.fifos.iter().enumerate() {
             let (entry, waits) = match self.awaits(fifo) {
-                Awaits::Commit | Awaits::Event(_) => continue,
+                Awaits::Commit | Awaits::Event(_) | Awaits::Part(_) => continue,
                 Awaits::Nothing => (fifo.entries.front(), false),
                 Awaits::Room => (
                     fifo.entries.iter().find(|entry| entry.held().is_none()),
@@ -3056,6 +3061,9 @@ impl WorkState {
         if pending.error.is_some() {
             return Awaits::Nothing;
         }
+        if let Some(value) = fifo.part().or_else(|| self.part_updates(pending)) {
+            return Awaits::Part(value);
+        }
         let segments = &pending.gpu.segments;
         if let Some(wait) = unmet(&segments[pending.next]) {
             return Awaits::Event(wait);
@@ -3082,6 +3090,33 @@ impl WorkState {
         }
     }
 
+    /// The progress value of the part that a command buffer waits for ([`Fifo::part`]) which was
+    /// committed before `waiter` and updates a fence `waiter` waits on: Metal, which holds none for its
+    /// own part, has the update submitted.
+    fn part_updates(&self, waiter: &Pending) -> Option<u64> {
+        if !waiter.gpu.fences.waits() {
+            return None;
+        }
+        self.fifos.iter().find_map(|fifo| {
+            fifo.head()
+                .filter(|head| {
+                    head.seq < waiter.seq && head.gpu.fences.updates_for(&waiter.gpu.fences)
+                })
+                .and_then(|_| fifo.part())
+        })
+    }
+
+    /// The head of the FIFO at `index`, where it is committed.
+    fn head_mut(&mut self, index: usize) -> Option<&mut (Arc<CbInner>, Pending)> {
+        let head = self.fifos.get_mut(index)?.entries.front_mut()?;
+        head.committed.as_mut()
+    }
+
+    /// Whether a queue's head waits for its own part before it ([`Awaits::Part`]).
+    fn holds_part(&self) -> bool {
+        self.fifos.iter().any(|fifo| fifo.part().is_some())
+    }
+
     /// The place to which a host wait to come sends what `fifo` holds for room, its group or, with
     /// none, its head: that of a fence's waiter or [`ROOM_LIMIT`] alone where that takes a piece of
     /// a capture cut ([`Batch::by_room`]).
@@ -3098,18 +3133,22 @@ impl WorkState {
     fn may_go_for_room(&self, fifo: &Fifo) -> bool {
         fifo.group.is_some()
             || match self.awaits(fifo) {
-                Awaits::Commit | Awaits::Event(_) => false,
+                Awaits::Commit | Awaits::Event(_) | Awaits::Part(_) => false,
                 Awaits::Room | Awaits::Nothing => true,
             }
     }
 
     /// The completion that wakes the submit thread, as a pass ends ([`Work::completed`]): what a
     /// queue holds goes once its first submission in flight completes, so completions short of that
-    /// one, as a group's members before its last, wake nothing. `u64::MAX` where none holds any.
+    /// one, as a group's members before its last, wake nothing. A head that waits for its own part
+    /// goes once that completes. `u64::MAX` where none holds any.
     fn wakes_at(&self) -> u64 {
         (self.fifos.iter())
-            .filter(|fifo| self.may_go_for_room(fifo))
-            .map(|fifo| (fifo.in_flight.front()).map_or(0, |&(value, _)| value))
+            .filter_map(|fifo| match self.awaits(fifo) {
+                Awaits::Part(value) => Some(value),
+                _ => (self.may_go_for_room(fifo))
+                    .then(|| (fifo.in_flight.front()).map_or(0, |&(value, _)| value)),
+            })
             .min()
             .unwrap_or(u64::MAX)
     }
@@ -3132,11 +3171,12 @@ impl WorkState {
             fifo.send_through = fifo.send_through.max(entry.place);
             return;
         }
+        // Before its status reads scheduled, so a host that has seen it scheduled reads the count.
+        counters.count(Metric::HeldForRoom);
         let spent = (&fifo.spent, &self.spent);
         joined.extend(schedules(cb, pending, now, spent));
         self.holds += 1;
         pending.held = Some(self.holds);
-        counters.count(Metric::HeldForRoom);
     }
 
     /// The FIFO, other than the one at `index`, whose first command buffer not yet scheduled, its
@@ -3251,6 +3291,9 @@ impl WorkState {
             }
             return Step::Staged;
         }
+        if head.gpu.segments[head.next].later.is_some() {
+            return Step::Records(index);
+        }
         // A command buffer that waits on a fence goes after each command buffer of another queue
         // held in a group or for room that updates it, which Metal would have submitted at its
         // commit (`crate::fence`): that queue goes through to it first, as a host wait for it
@@ -3304,10 +3347,6 @@ impl WorkState {
             {
                 let spent = (&fifo.spent, &self.spent);
                 joined.extend(schedules(&cb, &mut pending, now, spent));
-                if !pending.handlers.submitted.is_empty() {
-                    let submitted = std::mem::take(&mut pending.handlers.submitted);
-                    joined.push(Told::Submitted(Arc::clone(&cb), submitted));
-                }
                 // Another queue's submission took the pieces that a group was to take ahead of it.
                 fifo.group.take_if(|group| group.pieces);
                 fifo.behind_held(cb, pending, ended);
@@ -3359,10 +3398,7 @@ impl WorkState {
             group.unseen += 1;
         }
         group.leans.join(&segment.overs);
-        if let Some(coherence::Recorded {
-            reach: Some(reach), ..
-        }) = pending.gpu.coherence.as_deref()
-        {
+        for reach in pending.gpu.reaches() {
             let flushes = group.flushes.get_or_insert_with(Box::default);
             if !(flushes.reached.iter()).any(|held| Arc::ptr_eq(held, reach)) {
                 flushes.reached.push(Arc::clone(reach));
@@ -3474,11 +3510,11 @@ impl WorkState {
         let signals = !(staged.counted.is_empty() && staged.signals.is_empty());
         group.segments.push(staged);
         pending.next += 1;
-        if pending.next < pending.gpu.segments.len() {
-            return if signals {
-                Step::Goes(index)
-            } else {
-                Step::Staged
+        if let Some(next) = pending.gpu.segments.get(pending.next) {
+            // What waits for this part to complete has it go.
+            return match signals || waits_part(next) {
+                true => Step::Goes(index),
+                false => Step::Staged,
             };
         }
         let Some(Entry {
@@ -3875,6 +3911,14 @@ impl Fifo {
         self.head().filter(|head| head.next > 0)
     }
 
+    /// The progress value of its head's own part that the head's next segment waits for, where that
+    /// part is not seen complete ([`Later::waits`](crate::later::Later::waits)).
+    fn part(&self) -> Option<u64> {
+        let head = self.begun().filter(|head| head.error.is_none())?;
+        let runs = (self.in_flight.front()).is_some_and(|&(value, _)| value <= head.value);
+        (runs && waits_part(&head.gpu.segments[head.next])).then_some(head.value)
+    }
+
     /// Whether it holds a group that goes now: at teardown (`stop`), where a host wait is to come
     /// for one of its command buffers or one behind it, or with room ([`room`]). A round of the
     /// completion thread sends none: it holds what it saw complete when it began, so held work
@@ -3985,6 +4029,10 @@ enum Awaits {
     /// The event of this wait of its next segment, the first not met: a host value
     /// ([`Work::poke`]) or a signal staged in a pass meets it.
     Event(usize),
+    /// The submission of its own part before its next segment, or of that of a command buffer that
+    /// updates a fence it waits on, to be seen complete, at this progress value (`crate::later`): the
+    /// completion wakes the thread ([`WorkState::wakes_at`]).
+    Part(u64),
     /// Room ([`room`]), no segment of it staged: a completion leaves it ([`WorkState::wakes_at`]),
     /// or the queue goes through to it (a host wait, a fence's waiter, [`ROOM_LIMIT`]) or stops.
     Room,
@@ -3992,9 +4040,15 @@ enum Awaits {
     Nothing,
 }
 
-/// Whether every wait of `segment` is met by the host's value or by a submitted signal.
+/// Whether every wait of `segment` is met by the host's value or by a submitted signal, and by what
+/// its own command buffer holds.
 fn ready(segment: &Segment) -> bool {
-    unmet(segment).is_none()
+    unmet(segment).is_none() && !waits_part(segment)
+}
+
+/// Whether `segment` waits for its command buffer's part before it (`crate::later`).
+fn waits_part(segment: &Segment) -> bool {
+    segment.later.as_ref().is_some_and(|later| later.waits)
 }
 
 /// Whether `pending` takes no submission: nothing for the GPU, and no copy-in waits for it.
@@ -4079,7 +4133,6 @@ pub(crate) fn stage(
         command: segment.command.map(info),
         before: segment.before.iter().copied().map(info).collect(),
         ahead: segment.ahead.map(info),
-        depth_copied: segment.depth_copied,
         segment: Some(at),
         ..Staged::default()
     };
@@ -4172,7 +4225,8 @@ pub(crate) fn run(core: Arc<Core>) {
                 continue;
             }
         }
-        if stop && state.flush == 0 {
+        // What a part still running holds back is submitted once that completes, as what it runs is.
+        if stop && state.flush == 0 && !state.holds_part() {
             // The copy-ins not taken hold device copies, which hold the core.
             let captured = state.changes.clear();
             end_held(&core, state, |_| CommandBufferError::NotRun);
@@ -4187,6 +4241,9 @@ pub(crate) fn run(core: Arc<Core>) {
         // Asleep, the thread is busy with nothing.
         if !state.dirty {
             state.busy = None;
+            if core.submit_calls.rests() {
+                core.pool.nudge();
+            }
         }
         while !state.dirty {
             let limit = work.room_limit();
@@ -4206,6 +4263,7 @@ pub(crate) fn run(core: Arc<Core>) {
             };
         }
         state.dirty = false;
+        core.submit_calls.looks();
         // For the device tests: a pause holds the thread here, between passes (`Work::pause`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         {
@@ -4216,6 +4274,30 @@ pub(crate) fn run(core: Arc<Core>) {
             state.parked = false;
         }
     }
+}
+
+/// Records the next segment of the head of the FIFO at `index` (`crate::later`), with the work lock let
+/// go: only this thread takes a committed command buffer out of a FIFO, or a FIFO out of the list.
+fn record_later<'a>(
+    core: &'a Core,
+    mut state: MutexGuard<'a, WorkState>,
+    index: usize,
+) -> MutexGuard<'a, WorkState> {
+    let left = state.head_mut(index).and_then(|(_, pending)| {
+        (pending.gpu.segments.get_mut(pending.next)).and_then(|segment| segment.later.take())
+    });
+    let Some(left) = left else {
+        return state;
+    };
+    let now = times::host_time();
+    drop(state);
+    let ran = (left.command_types(), left.run(core));
+    let mut state = core.work.lock();
+    state.busy = Some((now, By::Submission));
+    if let Some((cb, pending)) = state.head_mut(index) {
+        later::put(core, cb, pending, ran);
+    }
+    state
 }
 
 /// One pass of the submit thread: stages what is ready in commit order, submits each group that
@@ -4260,6 +4342,10 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
             },
             Step::Staged => continue,
             Step::Goes(index) => index,
+            Step::Records(index) => {
+                state = record_later(core, state, index);
+                continue;
+            }
         };
         let index = match state.goes_before(index) {
             Some(before) => {
@@ -4278,6 +4364,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
         drop(state);
         // Before the submission is handed over, so its completed handlers come behind these.
         core.done.tell(&mut joined);
+        run_submitted(&mut ended);
         core.done.end_all(core, std::mem::take(&mut ended));
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (core.pool).meet(|at| matches!(at, crate::memory::GateAt::Submitting));
@@ -4306,6 +4393,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     if !joined.is_empty() || !ended.is_empty() {
         drop(state);
         core.done.tell(&mut joined);
+        run_submitted(&mut ended);
         core.done.end_all(core, ended);
         state = work.lock();
     }
@@ -4680,7 +4768,7 @@ fn submit(
     for upload in &uploads {
         for held in upload.held.iter() {
             let item = match held {
-                Held::Texture(image) if image.surface() => Handed::Image(Arc::clone(image)),
+                Held::Texture(image) if image.shared() => Handed::Image(Arc::clone(image)),
                 Held::Block(block) if block.memory.handed_family().is_some() => {
                     Handed::Block(Arc::clone(block))
                 }
@@ -4932,6 +5020,8 @@ fn submit(
     for (_, pending) in &mut finished {
         pending.withdrawn = first_withdrawn(&withdrawn, pending.seq);
     }
+    // Whether the calls returned `VK_SUCCESS`.
+    let mut went = true;
     match ok {
         Ok(()) => {
             // A command buffer that presents a drawable is scheduled now that the submission that
@@ -4958,18 +5048,13 @@ fn submit(
                         unsubmitted::cause(called.saturating_sub(committed), &since, &spent)
                     }));
                 }
-                // Only a submission containing the final segment carries its handlers.
-                // A withdrawal or a command buffer that ended earlier submitted no such work.
-                if pending.error.is_none() && !pending.handlers.submitted.is_empty() {
-                    let submitted = std::mem::take(&mut pending.handlers.submitted);
-                    told.push(Told::Submitted(Arc::clone(cb), submitted));
-                }
             }
             core.done.tell(&mut told);
         }
         // A loss ends every command buffer of the submission, the withdrawn ones too, as lost.
         Err(loss) => {
             withdrawn.clear();
+            went = false;
             complete::lose(core, LossMetBy::SubmitThread, timed, || {
                 fault::report(core, loss)
             });
@@ -5016,6 +5101,16 @@ fn submit(
             buffer.over_entries().owe_into(texture.id());
         }
     }
+    // Here, with no lock held: behind the calls, and ahead of the hand-over below, so of its
+    // completed handlers. What the submission leaves its textures and buffers is settled, so a
+    // command buffer a handler commits finds it.
+    if went {
+        let ran = (finished.iter()).filter(|(_, pending)| pending.withdrawn.is_none());
+        for image in ran.flat_map(|(_, pending)| &pending.gpu.depths_cleared) {
+            image.depth_cleared();
+        }
+        run_submitted(&mut finished);
+    }
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     (core.pool).meet(|at| matches!(at, crate::memory::GateAt::HandOver));
     core.done.submitted(
@@ -5033,6 +5128,17 @@ fn submit(
         leans,
         called,
         met,
+    }
+}
+
+/// Runs the submitted handlers of `commands`, whose last segment passed `vkQueueSubmit2` or that
+/// had none, on this thread with no lock held (`command::run_handlers`). One that ended, or was
+/// withdrawn, keeps its own, dropped uncalled as it retires.
+fn run_submitted(commands: &mut [Finished]) {
+    for (cb, pending) in commands {
+        if pending.error.is_none() && !pending.handlers.submitted.is_empty() {
+            crate::command::run_handlers(Arc::clone(cb), pending.handlers.submitted.drain(..));
+        }
     }
 }
 
@@ -5131,6 +5237,7 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<bool, (vk::Re
         }
         core.counters
             .count_by(Metric::SubmitCallNanosDuringFrees, nanos);
+        (core.counters).most(Metric::SubmitCallDuringFreesMaxNanos, nanos);
     }
     result
         .map(|()| {

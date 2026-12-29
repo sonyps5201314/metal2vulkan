@@ -127,6 +127,10 @@ pub struct ModuleBuilder {
     /// The heap bytes of [`ModuleBuilder::vector_parts`]' part lists, for
     /// [`ModuleBuilder::footprint`].
     pub(super) vector_part_bytes: usize,
+    /// The constant lanes of each vector of 64-bit integers the builder made one lane at a time of
+    /// constants and other values, by result (`FunctionBuilder::long_lanes`). Nothing here changes the
+    /// IR.
+    pub(super) long_lanes: HashMap<Value, [Option<u64>; 4]>,
     /// The value and constant each 32-bit unsigned sum of a value and a constant the lowering
     /// noted adds (`FunctionBuilder::note_sum`). Nothing here changes the IR.
     pub(super) sums: HashMap<Value, (Value, u32)>,
@@ -168,6 +172,12 @@ pub struct ModuleBuilder {
     /// Whether a `half`'s NaN bits are the device's conversion's under the float controls
     /// ([`ModuleBuilder::native_half_nans`]).
     native_half_nans: bool,
+    /// Whether a `half` rounded by the device's `OpQuantizeToF16` takes the sign of the value
+    /// rounded ([`ModuleBuilder::half_signs`]).
+    half_signs: bool,
+    /// The roundings to `half` by integer arithmetic emitted, and their words past the estimate
+    /// of a rounding ([`ModuleBuilder::integer_halves`]).
+    integer_halves: (u32, u64),
     /// Whether the module computes `half` on the device's 16-bit instructions
     /// ([`ModuleBuilder::sixteen_bit_half`]).
     sixteen_bit_half: bool,
@@ -176,10 +186,12 @@ pub struct ModuleBuilder {
 /// How the lowering rounds an `f32` to `half` (`lower::arith::narrow`): the device's own
 /// rounding. Lowering takes it from the profile's `shaderFloat16` and float-controls properties
 /// (`ArithPlan::quantize`). `Controlled` gives Metal's conversion to `half` (to nearest even on the
-/// half grid, half denormals kept, infinity from 65520 up) by the Vulkan spec; `Device` and
+/// half grid, half denormals kept, infinity from 65520 up) by the Vulkan spec, and `Integer` by its
+/// arithmetic; `Device` and
 /// `Converted` are within `PrecisionNote::NativeHalfQuantize`'s or `NativeHalfConversion`'s bound.
 /// It also chooses how a `half` is widened from its bits (`narrow::from_bits`): `OpFConvert` of
-/// the bits read as a 16-bit float in `Converted` and `Controlled`, `UnpackHalf2x16` in `Device`.
+/// the bits read as a 16-bit float in `Converted` and `Controlled` ([`QuantizeForm::sixteen`]),
+/// `UnpackHalf2x16` in `Device` and `Integer`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum QuantizeForm {
     /// The device's `OpQuantizeToF16` alone, on a profile without `shaderFloat16`: a result
@@ -196,6 +208,17 @@ pub enum QuantizeForm {
     /// makes such a conversion correctly rounded to nearest even with denormals, signed zeros,
     /// infinities and NaNs kept, and forbids removing it (`narrow::controlled_modes`).
     Controlled,
+    /// No quantize: integer arithmetic on the bits of the `f32`, on a profile without
+    /// `shaderFloat16` whose device's `OpQuantizeToF16` is unusable
+    /// (`DeviceDescription::quantize_to_f16_unusable`): Metal's `half(float)` of every value.
+    Integer,
+}
+
+impl QuantizeForm {
+    /// Whether the module can hold a 16-bit float: its profile has `shaderFloat16`.
+    pub fn sixteen(self) -> bool {
+        matches!(self, QuantizeForm::Converted | QuantizeForm::Controlled)
+    }
 }
 
 /// A 16-bit float format the lowering holds widened in `f32`, whose bits it may note.
@@ -278,6 +301,34 @@ impl ModuleBuilder {
         self.native_half_nans
     }
 
+    /// Set whether each `half` rounding in [`QuantizeForm::Device`] gives its result the sign of
+    /// the value rounded: `OpQuantizeToF16` may answer a zero of either sign for a negative zero or
+    /// a value too small for a normal `half`. Emission sets it where the function reads the sign of
+    /// a `half` (`ArithPlan::half_signs`); a builder that never sets it leaves the sign to the
+    /// device.
+    pub fn set_half_signs(&mut self, kept: bool) {
+        self.half_signs = kept;
+    }
+
+    /// Whether a `half` rounded by the device's `OpQuantizeToF16` takes the sign of the value
+    /// rounded ([`ModuleBuilder::set_half_signs`]).
+    pub fn half_signs(&self) -> bool {
+        self.half_signs
+    }
+
+    /// Count one rounding to `half` by integer arithmetic ([`QuantizeForm::Integer`]), which takes
+    /// up to `past` words more than the estimate of a rounding the plan's census holds.
+    pub fn count_integer_half(&mut self, past: u32) {
+        self.integer_halves.0 = self.integer_halves.0.saturating_add(1);
+        self.integer_halves.1 = self.integer_halves.1.saturating_add(u64::from(past));
+    }
+
+    /// The roundings [`ModuleBuilder::count_integer_half`] counted, and their words past the
+    /// plan's estimates.
+    pub fn integer_halves(&self) -> (u32, u64) {
+        self.integer_halves
+    }
+
     /// Set whether the module computes `half` on the device's 16-bit instructions
     /// (`lower::arith::narrow::half_in_16_bits`): a `half` `/` and `sqrt` are then the device's
     /// 16-bit instructions. Emission sets it from the profile; a builder that never sets it
@@ -346,6 +397,7 @@ impl ModuleBuilder {
             + self.top_clear.capacity() * std::mem::size_of::<Value>()
             + map_bytes(&self.vector_parts)
             + self.vector_part_bytes
+            + map_bytes(&self.long_lanes)
             + map_bytes(&self.sums)
             + map_bytes(&self.structs)
             + self.struct_bytes
@@ -814,8 +866,11 @@ impl ModuleBuilder {
     /// A varying holds numeric scalars, vectors, matrices, and implicit-layout aggregates of
     /// them: no `bool`, pointer, or opaque value anywhere inside.
     fn varying_type_ok(&self, ty: TypeId) -> BResult<bool> {
-        let mut stack = vec![ty];
+        let (mut stack, mut met) = (vec![ty], BTreeSet::new());
         while let Some(t) = stack.pop() {
+            if !met.insert(t) {
+                continue;
+            }
             match self.types.get(t)? {
                 Type::Int { .. } | Type::Float { .. } | Type::Matrix { .. } => {}
                 Type::Vector { elem, .. } => stack.push(*elem),
@@ -1505,6 +1560,7 @@ fn mode_contract(m: ExecMode) -> (u8, Option<u8>, &'static [ExecModel]) {
             (18, None, MESH)
         }
         ExecMode::RequireFullQuads => (19, None, FRAG),
+        ExecMode::PostDepthCoverage => (20, None, FRAG),
     }
 }
 

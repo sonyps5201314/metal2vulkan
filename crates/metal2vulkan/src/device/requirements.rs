@@ -376,8 +376,9 @@ pub enum VkExtension {
     KhrFormatFeatureFlags2,
     // Appended.
     /// `VK_EXT_post_depth_coverage` (never promoted, no feature member): a fragment shader's
-    /// `SampleMask` input read after the early depth and stencil tests. The translator reads it
-    /// nowhere: `Feature::PostDepthCoverage` is refused on every device.
+    /// `SampleMask` input read after the early depth and stencil tests, Metal's
+    /// `[[sample_mask, post_depth_coverage]]`, which a device without it refuses
+    /// (`Feature::PostDepthCoverage`).
     ExtPostDepthCoverage,
     // Appended.
     /// `VK_EXT_line_rasterization` (promoted to `VK_KHR_line_rasterization`, never core):
@@ -436,12 +437,17 @@ pub enum FloatControl {
 pub enum VkProperty {
     /// `subgroupSupportedStages` contains the stage.
     SubgroupStage(Stage),
+    /// `subgroupSupportedStages` contains the tessellation evaluation stage, which runs a
+    /// post-tessellation vertex function.
+    SubgroupEvaluationStage,
     /// `subgroupSupportedOperations` contains the operation class.
     SubgroupOperation(SubgroupOp),
     /// `subgroupQuadOperationsInAllStages`.
     SubgroupQuadOperationsInAllStages,
     /// `requiredSubgroupSizeStages` contains the stage.
     RequiredSubgroupSizeStage(Stage),
+    /// `requiredSubgroupSizeStages` contains the tessellation evaluation stage.
+    RequiredSubgroupSizeEvaluationStage,
     /// A float-controls property for one width.
     FloatControl(FloatControl, FloatWidth),
     /// `denormBehaviorIndependence` is at least `32_BIT_ONLY`.

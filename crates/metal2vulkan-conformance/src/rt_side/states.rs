@@ -503,9 +503,7 @@ impl RtSide<'_> {
         spec: &IcbDescriptor,
         commands: &[EncodedCommand],
     ) -> Answer<CommandsMade> {
-        // The runtime's descriptor has no field for the last nine, nor for the colour mapping it
-        // refuses. The counts are of the mesh draws it refuses by their types, and a command it
-        // makes draws with the executing encoder's states, whatever `inherit*` says.
+        // The runtime's descriptor has no field for the colour mapping it refuses.
         let IcbDescriptor {
             command_types,
             inherit_pipeline_state,
@@ -516,15 +514,9 @@ impl RtSide<'_> {
             support_dynamic_attribute_stride,
             support_color_attachment_mapping,
             max_kernel_threadgroup_memory_bind_count,
-            max_object_buffer_bind_count: _,
-            max_mesh_buffer_bind_count: _,
-            max_object_threadgroup_memory_bind_count: _,
-            inherit_depth_stencil_state: _,
-            inherit_depth_bias: _,
-            inherit_depth_clip_mode: _,
-            inherit_cull_mode: _,
-            inherit_front_facing_winding: _,
-            inherit_triangle_fill_mode: _,
+            max_object_buffer_bind_count,
+            max_mesh_buffer_bind_count,
+            max_object_threadgroup_memory_bind_count,
         } = *spec;
         if support_color_attachment_mapping {
             return Err(crate::case::Failure::unavailable(
@@ -541,6 +533,10 @@ impl RtSide<'_> {
         descriptor.max_kernel_buffer_bind_count = max_kernel_buffer_bind_count;
         descriptor.max_kernel_threadgroup_memory_bind_count =
             max_kernel_threadgroup_memory_bind_count;
+        descriptor.max_object_buffer_bind_count = max_object_buffer_bind_count;
+        descriptor.max_mesh_buffer_bind_count = max_mesh_buffer_bind_count;
+        descriptor.max_object_threadgroup_memory_bind_count =
+            max_object_threadgroup_memory_bind_count;
         descriptor.support_dynamic_attribute_stride = support_dynamic_attribute_stride;
         let made = (self.on.device)
             .new_indirect_command_buffer(&descriptor, commands.len() as u32)
@@ -548,6 +544,9 @@ impl RtSide<'_> {
         let mut refused = Vec::with_capacity(commands.len());
         for (at, command) in (0..).zip(commands) {
             refused.push(self.encode_command(&made, at, command)?);
+        }
+        for (command, refused) in std::iter::zip(commands, &refused) {
+            self.holds_states_of(command, refused);
         }
         Ok(CommandsMade {
             commands: keep(&mut self.indirect_commands, made),
@@ -584,6 +583,33 @@ impl RtSide<'_> {
                     .collect()
             }
         })
+    }
+
+    /// Holds the pipeline states `command` set, but at a step in `refused`, among the ones a pass
+    /// set: they announce their notes too ([`Side::announced`]).
+    pub(super) fn holds_states_of(
+        &mut self,
+        command: &EncodedCommand,
+        refused: &[Option<crate::case::Failure>],
+    ) {
+        let took = |at: &usize| refused.get(*at).is_none_or(Option::is_none);
+        match command {
+            EncodedCommand::Render(steps) => {
+                let taken = (steps.iter().enumerate()).filter(|(at, _)| took(at));
+                self.drawn.extend(taken.filter_map(|(_, step)| match step {
+                    RenderCommandStep::Pipeline(state) => Some(state.0 as usize),
+                    _ => None,
+                }));
+            }
+            EncodedCommand::Compute(steps) => {
+                let taken = (steps.iter().enumerate()).filter(|(at, _)| took(at));
+                self.dispatched
+                    .extend(taken.filter_map(|(_, step)| match step {
+                        ComputeCommandStep::Pipeline(state) => Some(state.0 as usize),
+                        _ => None,
+                    }));
+            }
+        }
     }
 
     /// One call on `encoder`, a command the CPU encodes; a call the runtime's command does not have
@@ -721,13 +747,35 @@ impl RtSide<'_> {
                 })?;
                 encoder.set_render_pipeline_state(state)
             }
+            RenderCommandStep::ObjectBuffer {
+                buffer,
+                offset,
+                index,
+            } => encoder.set_object_buffer(Some(self.held(*buffer)?), *offset, *index),
+            RenderCommandStep::MeshBuffer {
+                buffer,
+                offset,
+                index,
+            } => encoder.set_mesh_buffer(Some(self.held(*buffer)?), *offset, *index),
+            RenderCommandStep::ObjectThreadgroupMemoryLength { length, index } => {
+                encoder.set_object_threadgroup_memory_length(*length, *index)
+            }
+            RenderCommandStep::DrawMeshThreadgroups {
+                groups,
+                object,
+                mesh,
+            } => encoder.draw_mesh_threadgroups(*groups, *object, *mesh),
+            RenderCommandStep::DrawMeshThreads {
+                threads,
+                object,
+                mesh,
+            } => encoder.draw_mesh_threads(*threads, *object, *mesh),
             RenderCommandStep::Barrier => encoder.set_barrier(),
             RenderCommandStep::ClearBarrier => encoder.clear_barrier(),
             RenderCommandStep::Reset => {
                 encoder.reset();
                 Ok(())
             }
-            step => return Err(crate::case::Failure::unavailable(step.call())),
         };
         encoded.map_err(of_rt)
     }

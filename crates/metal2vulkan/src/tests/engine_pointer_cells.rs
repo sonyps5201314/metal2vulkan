@@ -628,6 +628,153 @@ fn a_possibly_null_arena_pointer_compares_by_offset() {
     }
 }
 
+/// Pointers read back from cells that only null is stored into, compared with null and with each
+/// other: equal, whatever the memory they are of keeps for null.
+#[test]
+fn a_pointer_that_is_always_null_compares_as_null() {
+    let cells = "entry:
+  %s = alloca ptr, align 8
+  %r = alloca ptr, align 8
+  store ptr null, ptr %r, align 8
+  %odd = trunc i32 %t to i1
+  br i1 %odd, label %a, label %b
+a:
+  store ptr null, ptr %s, align 8
+  br label %c
+b:
+  store ptr null, ptr %s, align 8
+  br label %c
+c:
+  %p = load ptr, ptr %s, align 8
+  %q = load ptr, ptr %r, align 8
+";
+    for (name, compare, want, counts) in [
+        ("none_is_null", "eq ptr %p, null", 1, (2, 1)),
+        ("none_is_set", "ne ptr %p, null", 0, (2, 1)),
+        ("null_below_none", "ult ptr null, %p", 0, (2, 1)),
+        ("none_beside_none", "uge ptr %p, %q", 1, (3, 2)),
+    ] {
+        let body = format!("{cells}  %n = icmp {compare}\n{STORE_FLAG}");
+        let bc = assemble(&kernel(name, 1, "", &body));
+        for (stem, bufs) in run_everywhere(&bc, name, &[vec![7; THREADS as usize]], counts) {
+            assert_eq!(bufs[0], vec![want; THREADS as usize], "{stem} {name}");
+        }
+    }
+}
+
+/// A cell null is stored into, and an object's address by one store that does not name the cell:
+/// through a pointer chosen in the run, by a function the kernel calls, and through a pointer read
+/// back from an array at a place the run knows. The pointer read from it is null in some runs only,
+/// so the compare is no constant. The function that calls itself runs once: a pipeline's call stack
+/// holds one activation unless its descriptor says more.
+#[test]
+fn a_store_that_names_no_cell_keeps_its_pointer_from_being_null() {
+    let set = "define internal void @set(ptr %to, ptr %what, i1 %c) noinline {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  store ptr %what, ptr %to, align 8
+  br label %b
+b:
+  ret void
+}
+";
+    let down = "define internal void @down(ptr %to, ptr %what, i1 %c, i32 %n) {
+entry:
+  %last = icmp ult i32 %n, 2
+  br i1 %last, label %a, label %again
+again:
+  %m = sub i32 %n, 2
+  call void @down(ptr %to, ptr %what, i1 %c, i32 %m)
+  ret void
+a:
+  br i1 %c, label %put, label %b
+put:
+  store ptr %what, ptr %to, align 8
+  br label %b
+b:
+  ret void
+}
+";
+    for (name, types, hidden) in [
+        (
+            "chosen",
+            "",
+            "  %to = select i1 %odd, ptr %s, ptr %r\n  store ptr %x, ptr %to, align 8\n",
+        ),
+        ("called", set, "  call void @set(ptr %s, ptr %x, i1 %odd)\n"),
+        (
+            "recursive",
+            down,
+            "  call void @down(ptr %s, ptr %x, i1 %odd, i32 %t)\n",
+        ),
+        (
+            "listed",
+            "",
+            "  %l0 = getelementptr inbounds [2 x ptr], ptr %l, i64 0, i64 0
+  store ptr %r, ptr %l0, align 8
+  %l1 = getelementptr inbounds [2 x ptr], ptr %l, i64 0, i64 1
+  store ptr %s, ptr %l1, align 8
+  %k = zext i1 %odd to i64
+  %lk = getelementptr inbounds [2 x ptr], ptr %l, i64 0, i64 %k
+  %to = load ptr, ptr %lk, align 8
+  store ptr %x, ptr %to, align 8
+",
+        ),
+    ] {
+        let body = format!(
+            "entry:
+  %x = alloca [4 x i32], align 4
+  %s = alloca ptr, align 8
+  %r = alloca ptr, align 8
+  %l = alloca [2 x ptr], align 8
+  store ptr null, ptr %s, align 8
+  store ptr null, ptr %r, align 8
+  %odd = trunc i32 %t to i1
+{hidden}  %p = load ptr, ptr %s, align 8
+  %n = icmp ne ptr %p, null
+{STORE_FLAG}"
+        );
+        let bc = assemble(&kernel(name, 1, types, &body));
+        let every = name != "recursive";
+        let want: Vec<u32> = (0..THREADS)
+            .map(|t| u32::from(t % 2 == 1 && (every || t < 2)))
+            .collect();
+        for stem in PROFILES {
+            let p = profile(stem).expect("profile");
+            let (plan, m) = typed_module(&bc, name, &p).expect("module");
+            assert_eq!(
+                count(&plan, "access.private.null_compare"),
+                0,
+                "{stem} {name}"
+            );
+            let res = resources(&plan, &[vec![7; THREADS as usize]]);
+            for out in run_both(&m, &res) {
+                assert_eq!(out, want, "{stem} {name}");
+            }
+        }
+    }
+}
+
+/// Null moved by eight bytes, and a pointer read from bytes data wrote, have null for their only
+/// object and are not null: their compare with null is refused, never a constant.
+#[test]
+fn a_moved_null_and_a_pointer_of_data_do_not_compare_as_null() {
+    let read = "  %p = load ptr, ptr %s, align 8\n";
+    let moved = format!(
+        "entry:\n  %s = alloca ptr, align 8\n  store ptr null, ptr %s, align 8\n{read}  \
+         %q = getelementptr i8, ptr %p, i64 8\n  %n = icmp ne ptr %q, null\n{STORE_FLAG}"
+    );
+    let control = moved.replace("i64 8", "i64 0");
+    refused_unlike("moved_null", "", &moved, &control);
+    let data = format!(
+        "entry:\n  %s = alloca i64, align 8\n  %w = zext i32 %t to i64\n  \
+         store i64 %w, ptr %s, align 8\n{read}  %n = icmp ne ptr %p, null\n{STORE_FLAG}"
+    );
+    let control = data.replace("i64 %w, ptr", "ptr null, ptr");
+    refused_unlike("data_as_pointer", "", &data, &control);
+}
+
 /// A signed compare with null depends on the address's sign, which the arena offset does not carry:
 /// refused. The unsigned compare folds.
 #[test]
@@ -1178,9 +1325,9 @@ fn a_pointer_stored_as_its_bits_reads_back_as_the_pointer() {
     }
 }
 
-/// A texture's bits stored into a struct field (RealityKit's and SceneKit's shape) are a store of
-/// its handle: read back as a pointer, the write binds the texture, and the integer is never formed
-/// (it was a texture `ptrtoint`, refused). Never read back, the store goes with what nothing
+/// A texture's bits stored into a struct field (RealityKit's and SceneKit's shape) are the texture:
+/// the field is stored and loaded as its handle, no store of bits is left (it was a texture
+/// `ptrtoint`, refused), and the write binds it. Never read back, the store goes with what nothing
 /// observes.
 #[test]
 fn a_texture_stored_as_its_bits_is_its_handle() {
@@ -1224,7 +1371,7 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
                 uses("access.cell.store"),
                 uses("access.cell.load")
             ),
-            (1, 1, 1),
+            (0, 1, 1),
             "{stem}"
         );
         assert!(
@@ -1342,8 +1489,8 @@ z:
 }
 
 /// Textures parked in a private array and read back at a run-time index through an integer (`load
-/// i64` then `inttoptr`), the `fsNormalsUV` shape: each read is a cell word over both handles, so
-/// the sample switches between the two textures statically.
+/// i64` then `inttoptr`), the `fsNormalsUV` shape: the read is of the handle itself, one of the two
+/// stored, so the write switches between the two textures statically.
 #[test]
 fn textures_read_back_through_their_bits_at_a_dynamic_index_are_handles() {
     let text = r#"%T = type { ptr addrspace(1) }
@@ -1391,7 +1538,7 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
                 uses("access.cell.load"),
                 uses("access.cell.word")
             ),
-            (2, 1, 1),
+            (2, 1, 0),
             "{stem}"
         );
         assert!(
@@ -1480,7 +1627,9 @@ fn pointer_bits_copied_out_of_the_cells_are_data() {
 /// A null device pointer inserted into a struct (`fsSFBCompose*` builds its texture struct with
 /// null members) and extracted is the null pointer in the extraction's representation, as such a
 /// member of a member-wise phi is; parked in a cell, it reads back as null and compares equal to
-/// null, where the other member does not.
+/// null, where the other member does not. The members are read out of the struct before lowering, as
+/// where a pointer is stored in thread memory (`canon::members`), so lowering meets no struct of
+/// them; [`a_constant_base_s_member_is_its_constant`] holds what it does with one.
 #[test]
 fn a_null_pointer_member_is_the_null_pointer() {
     let text = kernel(
@@ -1522,7 +1671,8 @@ body:
     for stem in PROFILES {
         let (plan, _) =
             typed_module(&bc, "nullmember", &profile(stem).expect("profile")).expect("module");
-        assert_eq!(count(&plan, "arith.aggregate.null"), 1, "{stem}");
+        let mut structs = plan.census().into_keys();
+        assert!(!structs.any(|n| n.starts_with("arith.aggregate")), "{stem}");
     }
 }
 
@@ -1581,7 +1731,7 @@ fn a_constant_base_s_member_is_its_constant() {
 /// (the chain's `poison` base), each member extracted and spilled into a private struct. Those
 /// members are the null handle in their cells: a write through each, read back, is a switch with no
 /// texture to write (`texture.null.switch`). The texture read back from its own slot is its static
-/// handle. (Read back, the null members' stores are observed; unread, they would go with what
+/// handle. The members are read out of the struct before lowering (`canon::members`). (Read back, the null members' stores are observed; unread, they would go with what
 /// nothing observes.)
 #[test]
 fn null_texture_members_spilled_to_a_cell_are_null_handles() {
@@ -1637,9 +1787,158 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
                 uses("access.cell.load"),
                 uses("texture.null.switch"),
             ),
-            (3, 3, 3, 2),
+            (0, 3, 3, 2),
             "{stem}: {:?}",
             a.strategies.entries.keys().collect::<Vec<_>>()
         );
+    }
+}
+
+/// A ring that keeps its head beside its words: `head - held` takes the ring's own address as an
+/// integer, which reaches no memory, so the ring forwards. The head is one the loop has moved, stored
+/// alone or read back as well.
+#[test]
+fn a_ring_whose_address_is_an_integer_keeps_its_head() {
+    let ring = |name: &str, head: &str| {
+        let body = r#"entry:
+  %r = alloca %R, align 8
+  %h = getelementptr inbounds %R, ptr %r, i64 0, i32 1
+  %i = zext i32 %t to i64
+  %g = getelementptr inbounds i32, ptr addrspace(1) %b1, i64 %i
+  %v = load i32, ptr addrspace(1) %g, align 4
+  %n = and i32 %v, 7
+  %k = zext i32 %n to i64
+  %p = getelementptr inbounds %R, ptr %r, i64 0, i32 0, i64 %k
+  store i32 %v, ptr %p, align 4
+  %past = getelementptr inbounds i32, ptr %p, i64 1
+  store ptr %past, ptr %h, align 8
+  %head = HEAD
+  %back = getelementptr inbounds i32, ptr %head, i64 -1
+  %x = load i32, ptr %back, align 4
+  %to = ptrtoint ptr %head to i64
+  %from = ptrtoint ptr %r to i64
+  %bytes = sub i64 %to, %from
+  %low = trunc i64 %bytes to i32
+  %sum = add i32 %x, %low
+  %o = getelementptr inbounds i32, ptr addrspace(1) %b0, i64 %i
+  store i32 %sum, ptr addrspace(1) %o, align 4
+  ret void
+"#;
+        let body = body.replace("HEAD", head);
+        kernel(name, 2, "%R = type { [8 x i32], ptr }", &body)
+    };
+    let inp = input(9);
+    let want: Vec<u32> = (inp.iter())
+        .map(|v| v.wrapping_add(4 * (v & 7) + 4))
+        .collect();
+    let bufs = [vec![0; THREADS as usize], inp];
+    for (name, head, loads) in [
+        ("kept", "getelementptr inbounds i32, ptr %p, i64 1", 0),
+        ("read", "load volatile ptr, ptr %h, align 8", 1),
+    ] {
+        let text = ring(name, head);
+        for (stem, bufs) in run_everywhere(&assemble(&text), name, &bufs, (1, loads)) {
+            assert_eq!(bufs[0], want, "{stem} {name}");
+        }
+    }
+}
+
+/// Numbers read at an index of the run could be any bytes of their structure, the thread pointer's
+/// and the device pointer's beside them too: the structure is a pool, whose device pointer is data.
+#[test]
+fn thread_pointers_are_kept_beside_numbers_read_at_an_index_of_the_run() {
+    let text = kernel(
+        "beside",
+        2,
+        "%S = type { [4 x i32], ptr, ptr addrspace(1), ptr }",
+        r#"entry:
+  %s = alloca %S, align 8
+  %own = alloca i32, align 4
+  %i = zext i32 %t to i64
+  %g = getelementptr inbounds i32, ptr addrspace(1) %b1, i64 %i
+  %v = load i32, ptr addrspace(1) %g, align 4
+  store i32 %v, ptr %own, align 4
+  %p0 = getelementptr inbounds %S, ptr %s, i64 0, i32 0, i64 0
+  store i32 5, ptr %p0, align 4
+  %p1 = getelementptr inbounds %S, ptr %s, i64 0, i32 0, i64 1
+  store i32 6, ptr %p1, align 4
+  %q = getelementptr inbounds %S, ptr %s, i64 0, i32 1
+  store ptr %own, ptr %q, align 8
+  %d = getelementptr inbounds %S, ptr %s, i64 0, i32 2
+  store ptr addrspace(1) %b1, ptr %d, align 8
+  %z = getelementptr inbounds %S, ptr %s, i64 0, i32 3
+  store ptr null, ptr %z, align 8
+  %n = and i32 %t, 1
+  %k = zext i32 %n to i64
+  %at = getelementptr inbounds i32, ptr %p0, i64 %k
+  %x = load i32, ptr %at, align 4
+  %y = load i32, ptr %own, align 4
+  %sum = add i32 %x, %y
+  %o = getelementptr inbounds i32, ptr addrspace(1) %b0, i64 %i
+  store i32 %sum, ptr addrspace(1) %o, align 4
+  ret void
+"#,
+    );
+    let inp = input(3);
+    let want: Vec<u32> = (inp.iter().zip(0..))
+        .map(|(v, t)| v.wrapping_add(5 + (t & 1)))
+        .collect();
+    let bufs = [vec![0; THREADS as usize], inp];
+    for (stem, bufs) in run_everywhere(&assemble(&text), "beside", &bufs, (2, 0)) {
+        assert_eq!(bufs[0], want, "{stem}");
+    }
+}
+
+/// An array of structures that hold a threadgroup pointer beside a thread pointer, read at an index of
+/// the run: each member keeps its pointers. The array is no pool, whose threadgroup pointer would be
+/// data, a pointer of which has no address.
+#[test]
+fn an_array_of_threadgroup_and_thread_pointers_keeps_both_at_an_index_of_the_run() {
+    let text = kernel(
+        "kits",
+        2,
+        "%K = type { ptr addrspace(3), ptr, i32 }\n\
+         @g = internal addrspace(3) global [32 x i32] undef, align 4",
+        r#"entry:
+  %kits = alloca [2 x %K], align 8
+  %own = alloca [2 x i32], align 4
+  %i = zext i32 %t to i64
+  %g = getelementptr inbounds i32, ptr addrspace(1) %b1, i64 %i
+  %v = load i32, ptr addrspace(1) %g, align 4
+  %mine = getelementptr inbounds [32 x i32], ptr addrspace(3) @g, i64 0, i64 %i
+  store i32 %v, ptr addrspace(3) %mine, align 4
+  %own0 = getelementptr inbounds [2 x i32], ptr %own, i64 0, i64 0
+  store i32 3, ptr %own0, align 4
+  %own1 = getelementptr inbounds [2 x i32], ptr %own, i64 0, i64 1
+  store i32 4, ptr %own1, align 4
+  %m0 = getelementptr inbounds [2 x %K], ptr %kits, i64 0, i64 0, i32 0
+  store ptr addrspace(3) %mine, ptr %m0, align 8
+  %k0 = getelementptr inbounds [2 x %K], ptr %kits, i64 0, i64 0, i32 1
+  store ptr %own0, ptr %k0, align 8
+  %m1 = getelementptr inbounds [2 x %K], ptr %kits, i64 0, i64 1, i32 0
+  store ptr addrspace(3) %mine, ptr %m1, align 8
+  %k1 = getelementptr inbounds [2 x %K], ptr %kits, i64 0, i64 1, i32 1
+  store ptr %own1, ptr %k1, align 8
+  %n = and i32 %t, 1
+  %k = zext i32 %n to i64
+  %mp = getelementptr inbounds [2 x %K], ptr %kits, i64 0, i64 %k, i32 0
+  %m = load ptr addrspace(3), ptr %mp, align 8
+  %x = load i32, ptr addrspace(3) %m, align 4
+  %kp = getelementptr inbounds [2 x %K], ptr %kits, i64 0, i64 %k, i32 1
+  %kept = load ptr, ptr %kp, align 8
+  %y = load i32, ptr %kept, align 4
+  %sum = add i32 %x, %y
+  %o = getelementptr inbounds i32, ptr addrspace(1) %b0, i64 %i
+  store i32 %sum, ptr addrspace(1) %o, align 4
+  ret void
+"#,
+    );
+    let inp = input(5);
+    let want: Vec<u32> = (inp.iter().zip(0..))
+        .map(|(v, t)| v.wrapping_add(3 + (t & 1)))
+        .collect();
+    let bufs = [vec![0; THREADS as usize], inp];
+    for (stem, bufs) in run_everywhere(&assemble(&text), "kits", &bufs, (4, 2)) {
+        assert_eq!(bufs[0], want, "{stem}");
     }
 }

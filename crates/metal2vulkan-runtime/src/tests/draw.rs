@@ -1713,6 +1713,59 @@ pub(crate) mod on_device {
         });
     }
 
+    /// One fragment function in a state without alpha to coverage and then in an equal one with it:
+    /// drawn with an alpha of 0, the first writes its color and the second leaves the cleared one,
+    /// with each state's `VkPipeline` a link of libraries and with it made whole
+    /// ([`crate::render::alpha_said`]).
+    #[test]
+    fn every_device_covers_by_alpha_behind_an_equal_state_that_does_not() {
+        let library = examples();
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let mut coverage = plain.clone();
+        coverage.alpha_to_coverage = true;
+        const CLEAR_GREEN: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
+        for without in [&[][..], crate::floor::PIPELINE_LIBRARY_EXTENSIONS] {
+            let options = || DeviceOptions {
+                without,
+                ..Default::default()
+            };
+            each_device_with(options, |name, _, device| {
+                let mut buffers = Buffers::new(&device);
+                let whole = floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+                let positions = buffers.of(&device, &whole);
+                let colors = buffers.of(&device, &floats(&[CLEAR_GREEN; 3].concat()));
+                let queue = device.new_command_queue(4).expect("a queue");
+                let draw = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
+                let draws = |d: &RenderPipelineDescriptor| {
+                    let state = state(name, &device, d);
+                    let usage = TextureUsage::RENDER_TARGET;
+                    let color = target(&device, PixelFormat::RGBA8Unorm, usage);
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    draw(encoder.set_render_pipeline_state(&state));
+                    draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                    draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                    encoder.end_encoding();
+                    ran(name, &command_buffer);
+                    read(&color, 4)
+                };
+                let drawn = rgba8(CLEAR_GREEN).repeat((SIDE * SIDE) as usize);
+                assert_eq!(draws(&plain), drawn, "{name}: without alpha to coverage");
+                let kept = draws(&coverage);
+                assert_ne!(kept[..4], drawn[..4], "{name}: with alpha to coverage");
+                assert_eq!(
+                    kept,
+                    kept[..4].repeat((SIDE * SIDE) as usize),
+                    "{name}: with alpha to coverage"
+                );
+                let libraries = device.core().capabilities.pipeline_libraries;
+                println!("{name}: an alpha of 0 covers nothing, pipeline libraries {libraries}");
+            });
+        }
+    }
+
     /// A state whose descriptor names the line class (`inputPrimitiveTopology`) makes its line
     /// pipeline as a main one, its `finish_pipeline` making it beside the triangle one: its
     /// first draw of lines makes nothing and waits for nothing, and draws its row.
@@ -2814,7 +2867,7 @@ pub(crate) mod on_device {
                 ),
             ),
         ];
-        let options = || crate::DeviceOptions {
+        let options = || DeviceOptions {
             reported: Some(without_dual_source),
             ..crate::DeviceOptions::default()
         };
@@ -4120,18 +4173,18 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 ran(name, &command_buffer);
                 let after = counters.metrics();
                 let shadows = counters.gauges();
-                // Through the loop: the pass's two, the move, the memory barrier's, the segment's
-                // end. Through a copy: the pass's two, two around the shadow's clear and two
+                // Through the loop: the pass's first, the move, the memory barrier's, the segment's
+                // end, which moves the image home. Through a copy: the pass's two, two around the shadow's clear and two
                 // around the copy, the segment's end, and the upload's two, which the submission
                 // records ahead of the pass: the one that moves the new shadow home, from
                 // undefined to shader-read-only, where the copies' barriers take it from, and the
                 // upload's end. In place: the pass's two, two inside the subpass, for the clear and
                 // for the memory barrier (the pipeline's own order in place of the second, where it
                 // has one), the segment's end. Under unified image layouts the pass's
-                // start records nothing, and its end only the feedback layout's move home.
+                // start and end record nothing.
                 let barriers = match (looped, in_place, unified) {
-                    (true, _, false) => 5,
-                    (true, _, true) => 4,
+                    (true, _, false) => 4,
+                    (true, _, true) => 3,
                     (false, true, false) => 5 - ordered,
                     (false, true, true) => 3 - ordered,
                     (false, false, false) => 9,
@@ -4145,8 +4198,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     (barriers, 1),
                     "{name} {case}: barriers, passes"
                 );
-                // By cause: the pass's start and its move home, and the segment's end; the rest
-                // inside the pass, but the upload's two.
+                // By cause: the pass's start and its move home, which through the loop the segment's
+                // end makes, and that end; the rest inside the pass, but the upload's two.
                 let causes = |m: &crate::Metrics| {
                     [
                         m.pass_start_barriers,
@@ -4162,10 +4215,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     .zip(causes(&before))
                     .map(|(after, before)| after - before)
                     .collect();
-                let (start, home) = match unified {
-                    true => (0, u64::from(looped)),
-                    false => (1, 1),
-                };
+                let start = u64::from(!unified);
+                let home = u64::from(!unified && !looped);
                 let expected = match (looped, in_place) {
                     (true, _) => [start, home, 0, 0, 1, 0, 2],
                     (false, true) => [start, home, 0, 0, 1, 0, 2 - ordered],

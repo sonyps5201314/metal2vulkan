@@ -54,7 +54,8 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
 /// reconvergence modes, each for the optional features of its own, quad control and the fragment
 /// shader interlock, for `shaderQuadControl` and `fragmentShaderPixelInterlock` where the device
 /// reports them, the shader stencil export, through which a fragment function's `[[stencil]]`
-/// output is the fragment's stencil reference (`FragStencilRefEXT`), the portability subset, which
+/// output is the fragment's stencil reference (`FragStencilRefEXT`), the coverage after the early
+/// depth and stencil tests, which has no feature, the portability subset, which
 /// Vulkan requires enabled where a device lists it, with the portability features the floor asks
 /// of such a device and those of the others the translator names that it states, the vertex attribute divisor's two extensions, for the step-rate feature
 /// of their own: the KHR, and the EXT it was promoted from, whose feature and pipeline structures
@@ -87,6 +88,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::khr::shader_quad_control::NAME,
     ash::ext::fragment_shader_interlock::NAME,
     ash::ext::shader_stencil_export::NAME,
+    ash::ext::post_depth_coverage::NAME,
     ash::khr::portability_subset::NAME,
     ash::khr::vertex_attribute_divisor::NAME,
     ash::ext::vertex_attribute_divisor::NAME,
@@ -180,7 +182,8 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[
 /// barrier and no end of the rendering. Device creation enables it, with its colour read feature
 /// (`shaderTileImageColorReadAccess`), where the device has the attachment feedback loop
 /// (`Capabilities::feedback_loop`), lists it, reports that feature and reports
-/// `shaderTileImageCoherentReadAccelerated`, and not otherwise
+/// `shaderTileImageCoherentReadAccelerated`, on a driver without
+/// [`DriverBug::ShaderTileImageColorRead`], and not otherwise
 /// (`Capabilities::tile_image_color_read`). A device without it reads through the feedback loop,
 /// ordered between draws alone, or without that through a render pass object's input attachments,
 /// ordered within a draw too where [`RASTER_ORDER_EXTENSIONS`] is enabled
@@ -426,6 +429,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::KhrFragmentShaderBarycentric)
     } else if name == ash::ext::shader_stencil_export::NAME {
         Some(VkExtension::ExtShaderStencilExport)
+    } else if name == ash::ext::post_depth_coverage::NAME {
+        Some(VkExtension::ExtPostDepthCoverage)
     } else if name == ash::ext::robustness2::NAME {
         Some(VkExtension::ExtRobustness2)
     } else if name == ash::khr::portability_subset::NAME {
@@ -478,8 +483,9 @@ pub(crate) const TEXTURES: u32 = 65_536;
 /// against the storage-image limits beside the arrays a resource ID reaches.
 pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
 
-/// The elements of one run of [`LEVEL_ELEMENTS`]: a texture's levels, at most the 15 of the
-/// largest texture a device answers (16,384 texels a side), then a null; so 4,096 runs.
+/// The elements of the longest run of [`LEVEL_ELEMENTS`]: a texture's levels, at most the 15 of the
+/// largest texture a device answers (16,384 texels a side), then a null. A texture of fewer levels
+/// takes a shorter run (`crate::arrays`' `LevelRuns`).
 pub(crate) const LEVEL_RUN: u32 = 16;
 
 /// Optional tail elements past `2 * TEXTURES` in set 1 for unswizzled `[[color(n)]]` fetches.
@@ -1272,7 +1278,7 @@ pub(crate) const BARYCENTRICS: &[Feature] =
 
 /// The colour read feature of `VK_EXT_shader_tile_image` ([`TILE_IMAGE_EXTENSIONS`]): enabled
 /// where the device lists the extension, reports it and accelerates coherent reads, on a device
-/// with the feedback loop.
+/// with the feedback loop and a driver without [`DriverBug::ShaderTileImageColorRead`].
 pub(crate) const TILE_IMAGE: &[Feature] = &[feature!(
     tile_image.shader_tile_image_color_read_access => ShaderTileImageColorReadAccess
 )];
@@ -1406,6 +1412,9 @@ pub(crate) const GROUPS: &[Group] = &[
     Group(TILE_IMAGE_EXTENSIONS, TILE_IMAGE, |device| {
         device.offers(ATTACHMENT_READ_EXTENSIONS, ATTACHMENT_READS)
             && (device.tile_image).shader_tile_image_coherent_read_accelerated == vk::TRUE
+            && !device
+                .driver_bugs
+                .contains(&DriverBug::ShaderTileImageColorRead)
     }),
     Group(UNIFIED_LAYOUT_EXTENSIONS, UNIFIED_LAYOUTS, |_| true),
     Group(PIPELINE_LIBRARY_EXTENSIONS, PIPELINE_LIBRARIES, |device| {
@@ -1673,6 +1682,38 @@ pub enum DriverBug {
     /// host's, where the driver compresses nothing. No read of that form was measured on an
     /// affected driver.
     OpaqueSurfaceCompression,
+    /// ARM's own driver for its Mali GPUs (`VK_DRIVER_ID_ARM_PROPRIETARY`), every version: a colour
+    /// read of `VK_EXT_shader_tile_image` gives wrong colours without an error (the crate's README
+    /// holds the measurement). There [`Capabilities::tile_image_color_read`] is false, and
+    /// attachments are read through the feedback loop.
+    ShaderTileImageColorRead,
+    /// NVIDIA's driver (`VK_DRIVER_ID_NVIDIA_PROPRIETARY`), from 580: over a large buffer (48 MiB
+    /// where it was reported, and none at 16), a buffer and a linear image of the same device-local
+    /// bytes are not both read as compressed, or both as not, so what is written through one reads
+    /// scrambled through the other. Reported on an RTX 4070 Ti at 620.85.02 and not seen on a card
+    /// of ours with such memory; its sibling, over memory made for capture and replay, is on an RTX
+    /// 2080 ([`CaptureReplay`](Self::CaptureReplay)). There a Private block the consumer takes for
+    /// buffers alone ([`Device::take_buffer_block`](crate::Device::take_buffer_block)), and the
+    /// runtime's own, are of a device-local, host-visible type, which the driver never compresses,
+    /// where that type is of the Private type's own heap. A texture over a buffer in any other
+    /// Private block is made as elsewhere and counted
+    /// ([`Metrics::textures_over_compressible_memory`](crate::Metrics::textures_over_compressible_memory)),
+    /// as its texels may read scrambled.
+    AliasCompression,
+    /// NVIDIA's driver (`VK_DRIVER_ID_NVIDIA_PROPRIETARY`), below 581.29: making a pipeline whose
+    /// shader holds `OpQuantizeToF16` can end the process in the driver's compiler. Reported on a
+    /// Tesla P4 at 528.24 and 536.25 on Windows, not reproduced by us; a GTX 1070 Max-Q at 581.29
+    /// ran the same guest system, and no version between was seen, nor one below. The translator's
+    /// modules round a `half` by integer arithmetic there, to Metal's value. They hold the
+    /// instruction on no device with `shaderFloat16`, so the row changes nothing on one.
+    QuantizeToF16,
+    /// NVIDIA's driver (`VK_DRIVER_ID_NVIDIA_PROPRIETARY`), every version: making a pipeline whose
+    /// shader holds a loop that only adds up 64-bit numbers which count up themselves, such as
+    /// `s += i`, can end the process in the driver's compiler. It does on an RTX 5080 Laptop GPU at
+    /// 615.71.09, and does not on an RTX 2080 at 620.85.02; no newer version was read on a card of
+    /// the first kind. The translator's modules add the halves of such a sum apart there
+    /// (`DeviceDescription::counter_sums_unusable`).
+    CounterSums,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -1869,7 +1910,8 @@ pub struct Capabilities {
     pub depth_clip_control: bool,
     /// [`feedback_loop`](Self::feedback_loop) holds and the device lists
     /// [`TILE_IMAGE_EXTENSIONS`], reports `shaderTileImageColorReadAccess` and reports
-    /// `shaderTileImageCoherentReadAccelerated`: a fragment function's `[[color(n)]]` read of a
+    /// `shaderTileImageCoherentReadAccelerated`, and its driver is not one of
+    /// [`DriverBug::ShaderTileImageColorRead`]: a fragment function's `[[color(n)]]` read of a
     /// single-plane colour attachment whose image holds its format, or its alpha in red,
     /// reads it through its tile image, coherent, so a fetching draw neither ends the rendering
     /// nor records a barrier. Where it does not hold, such a read goes through the feedback loop,
@@ -2414,6 +2456,22 @@ pub(crate) unsafe fn buffer_requirements(device: &ash::Device) -> vk::MemoryRequ
     // `bufferDeviceAddress`, which the floor requires.
     unsafe { device.get_device_buffer_memory_requirements(&question, &mut answer) };
     answer.memory_requirements
+}
+
+/// The memory type whose memory the driver compresses under no buffer and no image, for Private
+/// memory that buffers alone are placed in, where the row
+/// [`DriverBug::AliasCompression`] applies and the device has one that is as good as the Private
+/// type: the first device-local, host-visible type a buffer takes ([`MemoryTypes::ring`]), where
+/// its heap is the Private type's, as it is on a card whose whole memory the host can reach. `None`
+/// elsewhere, the buffers then in the Private type: such a type on a small heap of its own would
+/// run out.
+pub(crate) fn uncompressed(capabilities: &Capabilities, types: MemoryTypes) -> Option<u32> {
+    let heap = |index: u32| capabilities.memory.memory_types[index as usize].heap_index;
+    (capabilities
+        .driver_bugs
+        .contains(&DriverBug::AliasCompression)
+        && heap(types.ring) == heap(types.private))
+    .then_some(types.ring)
 }
 
 /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,

@@ -63,6 +63,7 @@ pub mod chunk;
 pub mod color_write;
 pub mod demand;
 pub mod denormal;
+pub mod difference;
 pub mod divide;
 pub mod exact_division;
 pub mod extended_range;
@@ -77,6 +78,7 @@ pub mod narrow;
 pub mod ops;
 pub mod output_precision;
 pub mod pack;
+pub mod running;
 pub mod saturate;
 pub mod srgb;
 pub mod texel_round;
@@ -85,24 +87,26 @@ pub mod zero_minus;
 #[cfg(test)]
 mod tests;
 
+use crate::air::abi::{Builtin, ParamRole};
 use crate::air::intrinsics::{
     AirIntrinsic, Convert, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic, MathFn, NumKind, Pack, PackDir,
     PackFormat, Sign as AirSign,
 };
 use crate::air::intrinsics::{Elem, Math};
 use crate::air::ir::{
-    BinOp as AirBin, BlockId, CastOp, Const, FastMath, FloatPredicate, Inst, InstId, InstKind,
+    ArgIdx, BinOp as AirBin, CastOp, Const, FastMath, FloatPredicate, Inst, InstId, InstKind,
     IntFlags, IntPredicate, Type, TypeId as AirTypeId, Value, ValueId,
 };
 use crate::air::Entry;
 use crate::budget::Meter;
 use crate::device::{DeviceProfile, FloatWidth};
-use crate::error::{Error, Unsupported};
+use crate::error::Error;
 use crate::lower::access;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::FamilyStrategy;
 use crate::pipeline::artifact::PrecisionNote;
+use crate::pipeline::sym::Stage;
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder, QuantizeForm};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, FuncId, TypeId, Value as SValue};
@@ -193,7 +197,8 @@ pub enum ArithStrategy {
         form: Form,
     },
     /// A sum, a difference or a step of 64-bit lanes held at the end of their type, computed from
-    /// other values than the instruction's operands ([`saturate`]).
+    /// other values than the instruction's operands, a difference computed the other way round, or a
+    /// step of a running sum computed in two parts ([`saturate`], [`difference`], [`running`]).
     Saturate {
         s: saturate::Saturation,
         form: Form,
@@ -403,15 +408,6 @@ pub enum ArithStrategy {
     /// An `extractvalue` of a pointer member that a constant's or threadgroup global's address, or
     /// a place in one, supplied: its offset there ([`aggregate`]).
     Place(u32),
-    /// An `extractvalue` of member `path` of the member-wise phi `of` ([`aggregate::phi_type`]): a
-    /// composite extract from the phi's value.
-    Member {
-        of: ValueId,
-        path: Box<[u32]>,
-        /// The lanes of a `bool` vector member, held as `u32` lanes (`legal::as_member`): the
-        /// extract is compared with 0.
-        bools: Option<u8>,
-    },
 }
 
 impl FamilyStrategy for ArithStrategy {
@@ -481,6 +477,10 @@ impl FamilyStrategy for ArithStrategy {
                 ..
             } => "arith.convert.saturating",
             S::Convert {
+                kind: ConvertKind::PixelToInt { .. },
+                ..
+            } => "arith.convert.pixel",
+            S::Convert {
                 kind:
                     ConvertKind::ToFloat {
                         directed: Some(_), ..
@@ -518,7 +518,6 @@ impl FamilyStrategy for ArithStrategy {
             S::Forward(_) => "arith.aggregate.forward",
             S::Null(_) => "arith.aggregate.null",
             S::Place(_) => "arith.aggregate.place",
-            S::Member { .. } => "arith.aggregate.member",
         })
     }
 
@@ -529,9 +528,6 @@ impl FamilyStrategy for ArithStrategy {
         match self {
             S::IndexExtension | S::PointerAggregate => 0,
             S::Handle(_) | S::Forward(_) | S::Place(_) => 4,
-            S::Member { path, .. } => {
-                6u32.saturating_add(u32::try_from(path.len()).unwrap_or(u32::MAX))
-            }
             // Two operand conversions (a shift pair or a select each) and the operation.
             S::IndexWord(_) => 32,
             S::Copy => 4,
@@ -710,22 +706,17 @@ pub struct ArithPlan {
     /// The widths whose `SignedZeroInfNanPreserve` execution mode the entry declares: those of
     /// `preserve` the profile supports.
     pub modes: BTreeSet<u8>,
-    /// The value each forwarding `extractvalue` reads ([`aggregate::forwarded`]), and the
-    /// member-wise phi each member extraction reads.
+    /// The value each forwarding `extractvalue` reads ([`aggregate::forwarded`]).
     pub forwards: BTreeMap<InstId, Value>,
-    /// What each instruction that holds 64-bit lanes at the end of their type computes
-    /// ([`ArithStrategy::Saturate`]), whose values it reads instead of its operands.
+    /// What each instruction that holds 64-bit lanes at the end of their type, or is one of
+    /// [`ArithPlan::turned`] or [`ArithPlan::running`], computes ([`ArithStrategy::Saturate`]), whose
+    /// values it reads instead of its operands.
     pub saturations: BTreeMap<InstId, saturate::Saturation>,
-    /// The composite representation of each member-wise phi: a `phi` of an aggregate that holds
-    /// a pointer ([`aggregate::phi_type`]).
-    pub phis: BTreeMap<InstId, DemoteTy>,
-    /// The refusal each member-wise phi that has no composite type met while it was planned,
-    /// which the phi's selection, its extractions and the phis it feeds return
-    /// ([`aggregate::phi_refusal`]).
-    pub unplanned: BTreeMap<InstId, Unsupported>,
-    /// How each member-wise phi's value on the edge from a block is assembled from its incoming
-    /// aggregate's members ([`aggregate::incoming`]).
-    pub incoming: BTreeMap<(InstId, BlockId), aggregate::Build>,
+    /// The differences computed the other way round and negated ([`difference`]).
+    pub turned: BTreeSet<InstId>,
+    /// The additions and subtractions of 64-bit running sums, and the steps of pointers, computed in
+    /// two parts ([`running`]), each with what it adds.
+    pub running: BTreeMap<InstId, Value>,
     /// The `half` additions, subtractions and products held at `float` precision, unrounded,
     /// between a chain's roundings on a device without `shaderFloat16` ([`half_chain`]).
     pub held_at_float: BTreeSet<InstId>,
@@ -753,8 +744,12 @@ pub struct ArithPlan {
     /// widening under the float controls that make it Metal's, else that conversion as it is
     /// where the profile has `shaderFloat16` (noted `NativeHalfConversion`), else the device's
     /// `OpQuantizeToF16` alone (noted `NativeHalfQuantize` on every such profile: a result below
-    /// the smallest normal half may be a zero).
+    /// the smallest normal half may be a zero), or integer arithmetic where that is unusable.
     pub quantize: QuantizeForm,
+    /// Whether the function reads the sign of a `half`: its bits as an integer, as `signbit` and
+    /// Metal's compiler do, or as `copysign`'s ([`ArithPlan::reads_half`]). Each rounding by the
+    /// device's `OpQuantizeToF16` then keeps the sign of its operand ([`narrow::round`]).
+    pub half_signs: bool,
     /// Whether [`ArithPlan::quantize`] is the device's own rounding (native half rounding,
     /// [`narrow::native_rounding`]), decided with it by [`finish`].
     pub native_half: bool,
@@ -781,6 +776,12 @@ impl ArithPlan {
     /// without `SignedZeroInfNanPreserve` for 32 bits ([`ArithPlan::nan_tests`]).
     pub fn tests_nan(&mut self) {
         self.nan_tests = true;
+    }
+
+    /// Record that the function reads the bits of a value held as `from`, a `half`'s sign among them
+    /// ([`ArithPlan::half_signs`]).
+    pub fn reads_half(&mut self, from: Held) {
+        self.half_signs |= from == Held::Float(FloatFmt::Half);
     }
 
     /// Record a fused multiply-add, selected: the device's `Fma`, on `float` or on 16-bit floats
@@ -1574,6 +1575,7 @@ fn select_cast(
                 // The packed integer is a legal type on this profile.
                 legal::check_scalar(cx.profile, ops::packed_form(total).scalar())?;
             }
+            cx.families.arith.reads_half(from.held);
             return Ok(ArithStrategy::Bitcast { plan, from, to });
         }
         CastOp::PtrToInt | CastOp::IntToPtr | CastOp::AddrSpaceCast => {
@@ -1591,8 +1593,9 @@ fn sign(s: AirSign) -> Sign {
 }
 
 /// The strategy of instruction `at` (`inst`), with operands of form `f`, where it is a sum, a
-/// difference or a step held at the end of its type ([`saturate`]); the plan records what it reads.
-/// None is looked for in a chunked vector: 64-bit lanes come at most four at once in Metal.
+/// difference or a step held at the end of its type, a difference computed the other way round, or
+/// a step of a running sum computed in two parts ([`saturate`]); the plan records what it reads.
+/// None is looked for in a chunked vector: Metal's integer vectors have at most four lanes.
 fn saturation(
     cx: &mut SelectCx<'_>,
     at: InstId,
@@ -1601,7 +1604,7 @@ fn saturation(
     f: Form,
 ) -> Option<ArithStrategy> {
     let s = match chunk {
-        None => saturate::takes(cx, &inst.kind, f)?,
+        None => saturate::takes(cx, at, &inst.kind, f)?,
         Some(_) => return None,
     };
     cx.families.arith.saturations.insert(at, s);
@@ -1733,6 +1736,13 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
             LlvmFloatOp::Log2 => FloatFn::Log2,
             LlvmFloatOp::Sqrt => FloatFn::Sqrt,
             LlvmFloatOp::CopySign => FloatFn::CopySign,
+            LlvmFloatOp::Floor => FloatFn::Floor,
+            LlvmFloatOp::Ceil => FloatFn::Ceil,
+            LlvmFloatOp::Trunc => FloatFn::Trunc,
+            LlvmFloatOp::Round => FloatFn::Round,
+            LlvmFloatOp::Rint => FloatFn::Rint,
+            LlvmFloatOp::Exp => FloatFn::Exp,
+            LlvmFloatOp::Log => FloatFn::Log,
         }),
         LlvmIntrinsic::Int { op, .. } => Fun::Int(match op {
             LlvmIntOp::SMax => IntFn::Max(Sign::Signed),
@@ -1802,10 +1812,18 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
 /// answer of a call without flags. A function the device has an instruction for answers its
 /// special operands as the instruction does in every combination (`fract`), but `sign`, on every
 /// format: Metal's `+0` of a NaN, which MSL states and the instruction leaves open, unless the
-/// call carries `nnan` ([`FloatFn::FastSign`]).
+/// call carries `nnan` ([`FloatFn::FastSign`]). A `powr` that carries `nnan` and `ninf` is
+/// [`FloatFn::FinitePowr`] with either symbol and on `half` too.
 fn refine_float(op: FloatFn, fast: bool, fmf: FastMath, f: Form) -> FloatFn {
     if op == FloatFn::Sign && fmf.contains(FastMath::NNAN) {
         return FloatFn::FastSign;
+    }
+    let finite = FastMath::NNAN.union(FastMath::NINF);
+    if op == FloatFn::Powr
+        && fmf.contains(finite)
+        && matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half))
+    {
+        return FloatFn::FinitePowr;
     }
     if f.float_fmt() != Some(FloatFmt::F32) {
         return op;
@@ -1862,7 +1880,7 @@ fn select_call(
 ) -> Result<ArithStrategy, Error> {
     use crate::air::intrinsics::Precision;
     use crate::air::ir::Callee;
-    let mut fast = false;
+    let fast;
     let fun = match &call.callee {
         Callee::Air {
             op: AirIntrinsic::Math(m),
@@ -1890,7 +1908,12 @@ fn select_call(
             op: AirIntrinsic::Interleave(i),
             ..
         } if chunk.is_none() => return select_interleave(cx, inst, call, i.apart),
-        Callee::Llvm { op, .. } => llvm_math(op)?,
+        Callee::Llvm { op, .. } => {
+            let fun = llvm_math(op)?;
+            // One name for both modes: fast math is the call's flags, where `air` has a symbol.
+            fast = matches!(fun, Fun::Float(FloatFn::Exp | FloatFn::Log)) && every_flag(call.fmf);
+            fun
+        }
         _ => return Err(not_lowered()),
     };
     let arity = match &fun {
@@ -1948,7 +1971,11 @@ fn select_call(
             {
                 if matches!(
                     refined,
-                    FloatFn::Pow | FloatFn::FastPow | FloatFn::Powr | FloatFn::FastPowr
+                    FloatFn::Pow
+                        | FloatFn::FastPow
+                        | FloatFn::Powr
+                        | FloatFn::FastPowr
+                        | FloatFn::FinitePowr
                 ) {
                     // The chain keeps the notes `select_float_fn` recorded for the call,
                     // `NativeTranscendentals` among them: its products are the device's, where
@@ -1956,7 +1983,8 @@ fn select_call(
                     if let Some(k) = args.get(1).and_then(|v| const_pow_exponent(cx, *v, form)) {
                         return Ok(ArithStrategy::PowConstInt {
                             k,
-                            precise_powr: refined == FloatFn::Powr
+                            precise_powr: op == FloatFn::Powr
+                                && !fast
                                 && form.float_fmt() == Some(FloatFmt::F32),
                             form,
                             contract,
@@ -1981,6 +2009,9 @@ fn select_float_fn(
     let lowered =
         float_call(&mut cx.precision, op, fast, fmf, f, routes).ok_or_else(not_lowered)?;
     fp_env(cx, fmf, f);
+    if op == FloatFn::CopySign {
+        cx.families.arith.reads_half(f.held);
+    }
     if let FloatLowering::Fn(op) = lowered.how {
         let fmod = libm::takes_fmod(op, f);
         let arith = &mut cx.families.arith;
@@ -2533,11 +2564,21 @@ fn select_convert(
             saturate: None,
         },
     };
-    let kind = honored(cx.inputs.open_cl_mode, c, kind, from, to);
+    let kind = match honored(cx.inputs.open_cl_mode, c, kind, from, to) {
+        ConvertKind::ToInt {
+            signed,
+            round: None,
+        } if to.bits() >= 16 && from.float_fmt() == Some(FloatFmt::F32) && of_pixel(cx, x) => {
+            ConvertKind::PixelToInt { signed }
+        }
+        kind => kind,
+    };
     let consistent = match kind {
         ConvertKind::Float => from.is_float() && to.is_float(),
         ConvertKind::ToFloat { .. } => !from.is_float() && to.is_float(),
-        ConvertKind::ToInt { .. } => from.is_float() && to.is_int(),
+        ConvertKind::ToInt { .. } | ConvertKind::PixelToInt { .. } => {
+            from.is_float() && to.is_int()
+        }
         ConvertKind::Int { .. } => !from.is_float() && to.is_int(),
         ConvertKind::FromFp8(_)
         | ConvertKind::Fp8ToInt { .. }
@@ -2554,6 +2595,34 @@ fn select_convert(
         _ => None,
     };
     Ok(with_nan(cx, s, nan))
+}
+
+/// Whether every lane of `x` is a fragment function's `[[position]]`'s x or y itself: lanes 0 and 1
+/// of the parameter, taken out by an extract of a constant lane or by a shuffle, with nothing
+/// computed between. A position's z or w, and a value computed from x or y, are not.
+fn of_pixel(cx: &SelectCx<'_>, x: Value) -> bool {
+    let position = |v: Value| match v {
+        Value::Arg(arg) if cx.stage == Stage::Fragment => (cx.entry.ep.params.iter()).any(|b| {
+            matches!(b.role, ParamRole::Builtin(Builtin::Position(_)))
+                && ArgIdx::new(b.param) == arg
+        }),
+        _ => false,
+    };
+    let Value::Inst(i) = x else {
+        return false;
+    };
+    match cx.body.insts.get(i).map(|inst| &inst.kind) {
+        Some(InstKind::ExtractElement { vec, idx }) => {
+            position(*vec) && cx.entry.module.int(*idx).is_some_and(|lane| lane < 2)
+        }
+        // Both sources are a `float4` where one is the position.
+        Some(InstKind::ShuffleVector { a, b, mask }) => mask.iter().all(|lane| {
+            lane.is_some_and(|lane| {
+                (lane < 2 && position(*a)) || ((4..6).contains(&lane) && position(*b))
+            })
+        }),
+        _ => false,
+    }
 }
 
 /// `kind`, the conversion `c`'s types name, with the suffix `c` spells where the pipeline honors
@@ -2694,14 +2763,6 @@ pub fn emit(
         S::Forward(v) => cx.operand(fb, *v)?,
         S::Saturate { s, form } => saturate::emit(cx, fb, *s, *form)?,
         S::Null(d) => aggregate::null_value(cx, fb, d)?,
-        S::Member { of, path, bools } => {
-            let x = cx.operand(fb, *of)?;
-            let x = fb.composite_extract(x, path)?;
-            match bools {
-                Some(lanes) => ops::member_to_bools(fb, x, *lanes)?,
-                None => x,
-            }
-        }
         S::IndexWord(w) => access::index::emit_word(cx, fb, w)?,
         S::SinCos { shape, store } => {
             let p = nth(cx, &xs, 0)?;
@@ -2753,8 +2814,7 @@ fn arity(s: &ArithStrategy) -> Option<usize> {
         | S::Forward(_)
         | S::Saturate { .. }
         | S::Null(_)
-        | S::Place(_)
-        | S::Member { .. } => Some(0),
+        | S::Place(_) => Some(0),
         S::Chunked { parts, .. } => parts.first().and_then(|(_, p)| arity(p)),
         _ => None,
     }
@@ -2779,8 +2839,7 @@ fn value(
         | S::Forward(_)
         | S::Saturate { .. }
         | S::Null(_)
-        | S::Place(_)
-        | S::Member { .. } => return Err(cx.fail("a strategy with no value of its own")),
+        | S::Place(_) => return Err(cx.fail("a strategy with no value of its own")),
         S::Chunked {
             lanes,
             parts,

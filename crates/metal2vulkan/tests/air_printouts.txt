@@ -124,6 +124,7 @@ con_fetch_coverage.ll 500131645335df7b
 coverage_loop.ll cc6aad1d64c0d68e
 coverage_natural.ll 0efa488013b90d3a
 coverage_outputs.ll e4b6349e1201a1b7
+coverage_passes.ll a2a4bcb0725d63f9
 cube_face_reads.ll baea3447699aabe4
 cube_face_writes.ll 4bc0509788b68541
 dcs_dont_care_split.ll e84a9546dfc7dbaf
@@ -142,6 +143,8 @@ dfl_half_edge.ll b0a8af7631faf60a
 dfl_half_edge_fast.ll 21c629f6348e4473
 dfl_precise_trig_fast.ll d49d5b749b55db6a
 dic_post_process.ll 0589a351b21155ae
+differences.ll f3ae0aaa41f46b53
+differences_o0.ll 09a48502e47caf32
 dispatch_builtins.ll 36b0ed1bde6830f8
 draw_inputs.ll 313a3d5983afbb38
 dsm2_collective_branch.ll 1ea06bf38fa9e55d
@@ -213,6 +216,7 @@ fpc_constant_tables.ll 055f8b5a4123b7be
 fpc_frames.ll c1ab8d0e476cf28f
 fpc_passed_pointers.ll 7dc56d79fd1cb7b5
 fpc_pointer_functions.ll 9b62fc35f14ca07c
+fpc_table_entries.ll 55aef601d8b83003
 fpv_bfloat_textures.ll 46c337c11910d04c
 fpv_rgbx_textures.ll 247ccce6625f8d63
 fpv_srgb_draw_storage.ll 7f341bafe60d13f0
@@ -260,6 +264,7 @@ gsm_global_builtins_fragment_quad.ll 5901ee79dab93694
 gsm_global_builtins_ushort.ll 59d5c38fe960da37
 handle_array_choices.ll 33c31254a7bc1d69
 handles.ll 732837d0fe57f160
+handles_kept_in_memory.ll 6508ee9e58f92d8e
 hfb_filter_bank.ll 8aeb1239b36b27ce
 hlf_float_linear.ll 5d28163a6ff06dc9
 hlf_float_read.ll 2dcb455cef081fef
@@ -294,9 +299,10 @@ icb_merged_draws.ll 478598f8022912b3
 icb_merged_indexed.ll d943e7564dd7eb03
 icb_merged_ipatches.ll fb67e4e12104f5c9
 icb_merged_patches.ll cdd0621349081dc1
+icb_mesh_buffers.ll 044f2db9a342a714
 icb_mesh_encode.ll 9072cc18f0d6a7d4
 icb_mesh_template.ll c00b98f59cbb32d5
-icb_object_threadgroup.ll d46bff38ee9a816a
+icb_object_threadgroup.ll af61345fdfd867b5
 icb_render_indexed_encode.ll c2586c14519ddf3f
 icb_render_ipatch_encode.ll d8fad35540a9e381
 icb_render_patch_encode.ll dc76f3e722294a40
@@ -389,6 +395,7 @@ long_threadgroups.ll c544c2d49013c6c1
 men2_eight_bit_points.ll 2470c0eb260701d3
 mesh_amplified.ll f2d3b12c5732a2cd
 mesh_barrier.ll 621df6fec8d83e94
+mesh_bools.ll 6c18d0eae3989db3
 mesh_clip_distances.ll f7b4acb3bd05f710
 mesh_commands.ll 2f11801f338131e5
 mesh_depth_bias.ll 27952abdbb4fa4ab
@@ -514,6 +521,7 @@ rch_late_discard.ll 54ac0a25537c7b4b
 rch_uniform_branch.ll 073aee564d52ea09
 rch_vertex_math.ll 379d991120521e7a
 rdw_tile_kept.ll acf7523cc17a165f
+read_sampler_loop.ll 363c2d926fe6b4f3
 reconverge_sample.ll 6cc51a11b6fc88dd
 reconverge_select.ll dd07c1051a5b33ed
 reflected_types.ll 23c927832f7d8c23
@@ -640,6 +648,7 @@ tess_primitive_ids.ll f59d42924f0b1521
 tess_rendered_patches.ll b9b88c01395078ea
 tessellation.ll c958a78d77e3a066
 tessellation_literal.ll 5d80a732ce0a5922
+texel_swizzle_stages.ll b115c50cc6a05235
 texel_words.ll 1e90a2e19dd9a823
 texture_fence_turns.ll 83368f36460007e4
 texture_ops.ll 620d94e346277073

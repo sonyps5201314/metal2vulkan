@@ -60,8 +60,9 @@
 //! a first use) and the first-use waits that waited for it.
 
 use crate::arrays::BINDINGS;
+use crate::bound::Size;
 use crate::cache::{self, Key};
-use crate::command_functions::{Encoded, Types};
+use crate::command_functions::Stated;
 use crate::constants::Constants;
 use crate::counters::{FirstUse, Gauge, Metric, Origin, TranslatorCall, VariantMake, VariantStart};
 use crate::device::{lock, Core};
@@ -72,13 +73,16 @@ use crate::encoder::{
 use crate::error::{Error, Gap, KernelInputKind, Refusal};
 use crate::fault::{Held, HeldKernel, PipelinePart};
 use crate::hazard::Access;
-use crate::kernel_map::{bound_slots, under_bindings, Chroma, KernelKey, MadeFor, MEMO_ENTRIES};
+use crate::kernel_map::{
+    bound_slots, under_bindings, Chroma, Handles, KernelKey, MadeFor, MEMO_ENTRIES,
+};
 use crate::last_used::{take_idle, LastUsed};
 use crate::made::Made;
 use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
 use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
 use crate::stage::{Create, Heavy};
+use crate::state_ids::{self, PipelineStateId, PipelineStateIdRefused, StateId};
 use crate::times::host_time;
 use ash::vk;
 use metal2vulkan::cache::Hash256;
@@ -110,8 +114,7 @@ pub(crate) const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL;
 /// A cheap handle: clones share one state. A command buffer that dispatches with it keeps it until
 /// it retires. States of one content (the kernel, its constant values and linked functions, and
 /// the descriptor's fields that change the compile) share its translation and `VkPipeline`s;
-/// each numbers its own samplers. It answers no `gpuResourceID`, which Metal's state has
-/// (`MTLComputePipelineState.gpuResourceID`).
+/// each numbers its own samplers.
 #[derive(Clone)]
 pub struct ComputePipelineState {
     pub(crate) inner: Arc<PipelineInner>,
@@ -121,16 +124,18 @@ pub struct ComputePipelineState {
 /// consumer's pre-pass beside [`ComputePipelineState::prepare_dispatch`]
 /// ([`ComputePipelineState::dispatch_variant`]). Two keys are equal exactly when their
 /// dispatches run the same `VkPipeline`: of one compiled content, the same module, workgroup size,
-/// threadgroup memory lengths and, for a kernel that reaches an explicit imageblock, imageblock
-/// size. The states of one content share its `VkPipeline`s, so their
-/// keys compare equal; keys of different contents never do, on any device, even once one content
-/// is gone, so one memo serves every state.
+/// threadgroup memory lengths, for a kernel that reaches an explicit imageblock, imageblock size,
+/// and, for one whose private memory passes 16 KiB, both direct or both indirect. The states of one
+/// content share its `VkPipeline`s, so their keys compare equal; keys of different contents never
+/// do, on any device, even once one content is gone, so one memo serves every state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DispatchVariant {
     content: u64,
     module: Module,
     local: [u32; 3],
     lengths: Lengths,
+    /// Its threadgroups are those a count the GPU alone reads names ([`Constant::CountedGroups`]).
+    counted: bool,
 }
 
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -168,6 +173,7 @@ impl DispatchVariant {
             module: Module::Whole,
             local: [1, 1, 1],
             lengths: Lengths::default(),
+            counted: false,
         }
     }
 }
@@ -197,8 +203,11 @@ pub(crate) struct PipelineInner {
     pub(crate) tag: AtomicU64,
     /// The samplers the state numbers and the indices the consumer gave them.
     pub(crate) numbered: Numbered,
-    /// The descriptor's `supportIndirectCommandBuffers`.
-    for_commands: bool,
+    /// The number a command's record names it by; `None` for a state made without the descriptor's
+    /// `supportIndirectCommandBuffers`.
+    command: Option<StateId>,
+    /// The program asked for its ID ([`ComputePipelineState::gpu_resource_id`]).
+    named: OnceLock<()>,
     /// The descriptor of a state whose kernel is a function, and its content's key: what its
     /// variants are lowered from and kept under ([`PipelineInner::variant`]). `None` for a
     /// kernel the consumer compiled, which has none.
@@ -953,6 +962,9 @@ pub(crate) struct Interface {
     /// [`FieldValue::BindOffset`]'s `mask`: no field carries it, since the view starts at the
     /// slot's address, so the dispatch checks the address against it here.
     pub(crate) uniform_masks: Vec<(u32, u64)>,
+    /// Each slot whose address its fields or its uniform view hold to an alignment, with that less
+    /// 1 ([`masks_of`]): what a moved buffer's address is checked against.
+    pub(crate) slot_masks: Vec<(u32, u64)>,
     /// Each texture slot the kernel uses, with its access.
     pub(crate) textures: Vec<(u32, Access)>,
     /// Each texture slot the kernel uses, with the usage Metal asks of the texture bound there
@@ -992,14 +1004,12 @@ pub(crate) struct Interface {
     pub(crate) constexprs: Vec<(usize, CombinedSampler)>,
     /// Whether the kernel reads through an address that is not one of its bound slots.
     pub(crate) reads_unbound: bool,
-    /// Whether the kernel copies render commands (`RuntimeFact::CommandCopies`), which each
-    /// dispatch looks at (`Indirect::no_command_copies`).
+    /// Whether the kernel copies render commands (`RuntimeFact::CommandCopies`).
     pub(crate) copies_commands: bool,
-    /// What the kernel encodes of dispatches that no command's record holds
-    /// (`crate::command_functions`); none for one that encodes none of it.
-    pub(crate) encodes: Option<Encoded>,
-    /// The primitive types of the draws the kernel encodes; none of one that encodes none.
-    pub(crate) draws: Types,
+    /// Whether the kernel copies dispatches (`RuntimeFact::DispatchCopies`).
+    pub(crate) copies_dispatches: bool,
+    /// What the kernel encodes that no command's record holds (`crate::command_functions`).
+    pub(crate) encodes: Stated,
     /// Whether the kernel does any of the three, asked once where a dispatch's facts are found.
     pub(crate) reaches_commands: bool,
     /// Whether the kernel may read, sample or gather a `float` colour texture through a handle
@@ -1013,6 +1023,13 @@ pub(crate) struct Interface {
     /// (`PipelineInterface::handle_float_writes`): it runs its content lowered under
     /// `LoweringInputs::padded_handles` while a padded 10-bit plane lives, as one that reads one so.
     pub(crate) handle_float_writes: bool,
+    /// Whether the kernel may read a texture buffer through a handle
+    /// (`PipelineInterface::handle_texel_reads`): while one that reads through a swizzle lives on
+    /// the device, a dispatch runs the content lowered under `LoweringInputs::texel_swizzles`.
+    pub(crate) handle_texel_reads: bool,
+    /// Whether the kernel reads set 1, the texture and sampler arrays ([`reads_arrays`]): its
+    /// pipeline's bind binds set 1 first where its command buffer has not.
+    pub(crate) arrays: bool,
     /// Whether the kernel reads set 2, the second-plane array ([`reads_second_planes`]): its
     /// pipelines are made with the device's second layout, and a dispatch of it binds set 2 first
     /// where its command buffer has not.
@@ -1052,6 +1069,9 @@ pub(crate) struct Interface {
     /// Those of them a dispatch gives values of its own whatever the encoder has bound
     /// ([`of_each_dispatch`]).
     pub(crate) own_fields: Vec<Field>,
+    /// Those of [`Interface::other_fields`] a buffer that moves gives other values
+    /// ([`of_a_buffer`]).
+    pub(crate) buffer_fields: Vec<Field>,
     /// Whether the encoder's stage-in region is one of them.
     pub(crate) stage_in_region: bool,
     /// Those of them that ask something of a bound texture beside its ID and its format's word
@@ -1090,6 +1110,18 @@ pub(crate) struct Interface {
     pub(crate) required_subgroup_size: Option<u32>,
     /// The stage's create flags (`REQUIRE_FULL_SUBGROUPS`).
     pub(crate) stage_flags: vk::PipelineShaderStageCreateFlags,
+}
+
+impl Interface {
+    /// What the kernel may reach through a handle that only a content lowered for it reads or
+    /// writes as Metal does.
+    pub(crate) fn through_handles(&self) -> Handles {
+        Handles {
+            reads: self.handle_float_images,
+            writes: self.handle_float_writes,
+            texels: self.handle_texel_reads,
+        }
+    }
 }
 
 /// The threadgroup memory of a module beside the lengths set.
@@ -1167,6 +1199,10 @@ pub(crate) enum Constant {
     /// `LoweringInputs::texture_rows`, which runs only for a dispatch that binds a texture held as
     /// rows at a slot that may take them.
     TextureRows,
+    /// `CountedGroups`: 1 for the dispatches of a kernel with a private arena whose threadgroups
+    /// the GPU alone counts, an indirect one's or a command's of an indirect command buffer, which
+    /// run in rounds (`crate::arena`); 0 for a direct one's, whose pipeline has no loop of them.
+    CountedGroups,
 }
 
 /// Where each of `views` has its slot's bind offset among `fields` ([`Interface::view_words`]).
@@ -1351,6 +1387,13 @@ pub(crate) enum FieldValue {
     /// A `u64`: the address of the stage's constant data (`crate::constants`,
     /// `PushField::ConstantDataAddress`).
     ConstantData,
+    /// A `u64`: the address of the device's table of the texture buffers' swizzles
+    /// (`crate::index_tables`, `PushField::TexelSwizzles`).
+    TexelSwizzles,
+    /// A `u64`: the address of the device's table of the textures' levels (`crate::index_tables`,
+    /// `PushField::HandleLevels`); the dispatch or the draw names in it first the levels of each
+    /// texture the function may reach through a handle (`TextureObject::name_levels`).
+    HandleLevels,
     /// A `u32`: the viewports the render encoder set (`setViewports:count:`, at least 1), at or
     /// past which a vertex function's `[[viewport_array_index]]` stores `ViewportIndex` 0
     /// (`PushField::ViewportCount`).
@@ -1538,7 +1581,8 @@ fn state_of(
             compiled,
             tag: AtomicU64::new(0),
             numbered,
-            for_commands,
+            command: for_commands.then(StateId::default),
+            named: OnceLock::new(),
             source,
             taken: Mutex::new(LastUsed::new(MEMO_ENTRIES)),
             commands: Made::default(),
@@ -1723,8 +1767,8 @@ impl Compiled {
             }
             let _ = compiled.lower(Module::Partial, need);
         }
-        compiled.main = compiled.main_key(descriptor);
-        compiled.ragged = compiled.ragged_key(descriptor);
+        compiled.main = compiled.main_key(descriptor, made_for.records);
+        compiled.ragged = compiled.ragged_key(descriptor, made_for.records);
         if let StageSource::Function(function) = &descriptor.kernel {
             compiled.linked = function.linked.clone();
         }
@@ -1758,30 +1802,42 @@ impl Compiled {
     /// `[[max_total_threads_per_threadgroup(n)]]`, which alone brings Metal's answer below its
     /// 1024; the device's own limit is no declared bound. Its whole grids, threadgroup
     /// dispatches and indirect dispatches of that size run the plain module's
-    /// (`encoder::decide`); none where the module takes a threadgroup memory length or an
+    /// (`encoder::decide`), but a kernel's with a private arena run its indirect ones on a variant
+    /// of their own ([`Constant::CountedGroups`]), which is the main one of a content for commands
+    /// (`records`); none where the module takes a threadgroup memory length or an
     /// imageblock size from the encoder.
-    fn main_key(&self, descriptor: &ComputePipelineDescriptor) -> Option<DispatchVariant> {
+    fn main_key(
+        &self,
+        descriptor: &ComputePipelineDescriptor,
+        records: bool,
+    ) -> Option<DispatchVariant> {
         let (module, size) = match &self.form {
             Form::Tiled => (Module::Tiles, [GRID_TILE_THREADS, 1, 1]),
             Form::Square => (Module::Whole, SQUARE),
             Form::Sized => {
                 let size = self.declared_size(descriptor)?;
-                let (_, key) = self.sized_key(Dispatch::Threadgroups([1; 3]), size)?;
+                let (_, key) = self.sized_key(Dispatch::Threadgroups([1; 3]), size, records)?;
                 return Some(key);
             }
         };
-        let lengths = Lengths::zeros(self.whole.interface.threadgroups.len());
-        Some(self.dispatch_key(module, size, lengths))
+        let interface = &self.whole.interface;
+        let lengths = Lengths::zeros(interface.threadgroups.len());
+        let counted = records && interface.private_arena.is_some();
+        Some(self.dispatch_key(module, size, lengths, counted))
     }
 
     /// The key of an observing kernel's ragged grids at the size of its main pipeline
     /// ([`Compiled::main_key`]): its partial-threadgroups variant's, where the content has it
     /// and the variant takes that size, under the main pipeline's condition; none where it would
     /// run that variant on emulated SIMD groups, which its first need makes.
-    fn ragged_key(&self, descriptor: &ComputePipelineDescriptor) -> Option<DispatchVariant> {
+    fn ragged_key(
+        &self,
+        descriptor: &ComputePipelineDescriptor,
+        records: bool,
+    ) -> Option<DispatchVariant> {
         let size = self.declared_size(descriptor)?;
         let ragged = Dispatch::Threads(size.map(|axis| axis.saturating_add(1)));
-        let (module, key) = self.sized_key(ragged, size)?;
+        let (module, key) = self.sized_key(ragged, size, records)?;
         (module == Module::Partial).then_some(key)
     }
 
@@ -1803,14 +1859,22 @@ impl Compiled {
     }
 
     /// The module `dispatch` runs at `size`, the one its kernel declares
-    /// ([`Compiled::declared_size`]), and its key, decided as the dispatch decides them.
-    fn sized_key(&self, dispatch: Dispatch, size: [u32; 3]) -> Option<(Module, DispatchVariant)> {
+    /// ([`Compiled::declared_size`]), and its key, decided as the dispatch decides them, a
+    /// command's of an indirect command buffer where `records`.
+    fn sized_key(
+        &self,
+        dispatch: Dispatch,
+        size: [u32; 3],
+        records: bool,
+    ) -> Option<(Module, DispatchVariant)> {
         let set = Sizes {
             lengths: &[],
             imageblock: [1, 1],
         };
-        let (_, module, local, lengths) = self.dispatched(dispatch, size, set, Need::Key)?;
-        Some((module, self.dispatch_key(module, local, lengths)))
+        let (kernel, module, local, lengths, counted) =
+            self.dispatched(dispatch, size, set, Need::Key)?;
+        let counted = counted || records && kernel.interface.private_arena.is_some();
+        Some((module, self.dispatch_key(module, local, lengths, counted)))
     }
 
     /// The content of `whole`, its form, notes and Metal's answers, counted live, with no variant
@@ -2025,7 +2089,6 @@ pub(crate) type Created = Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Resu
 
 /// The one `VkPipeline` that `create` makes through the cache it is given: the part of the device's
 /// pipeline cache that lists `key`, or the open one (`crate::cache::creation`).
-/// The process's first compile comes before one that takes a shader (`crate::first_compile`).
 /// `call` names `create`'s Vulkan call, whose create info chains the creation feedback it is given
 /// ([`timed_creation`]). Counted as made of `origin`, and its call's time and feedback
 /// (`Metrics::pipeline_creation_nanos` and the fields after it).
@@ -2058,25 +2121,23 @@ pub(crate) fn created_through_cache(
 ) -> Result<vk::Pipeline, Error> {
     let creation = cache::creation(core, key);
     let cache = creation.handle();
-    // A link of libraries, which has no key, and a library that takes no shader stage compile none.
-    if key.is_some_and(Key::takes_a_shader) {
-        crate::first_compile::before(core);
-    }
     let (made, compiled, missed) =
         timed_creation(core, (origin, part), |feedback| create(cache, feedback));
     creation.end(compiled, missed);
     Ok(made.map_err(|(_, result)| Error::Vulkan { call, result })?[0])
 }
 
-/// `create`'s `vkCreateComputePipelines` or `vkCreateGraphicsPipelines` call of one pipeline, its
-/// create info chaining the `VkPipelineCreationFeedbackCreateInfo` it is given (Vulkan 1.3's, so
-/// every device of the floor takes it), which asks for the whole pipeline's feedback and no
-/// stage's and changes nothing the call makes. The call's time is counted
-/// (`Metrics::pipeline_creation_nanos`, `Metrics::pipeline_creation_max_nanos`), kept with `origin`
-/// where it is among the device's slowest (`Counters::slow_pipelines`), and where it
-/// made the pipeline, its feedback's flags (`Metrics::pipeline_cache_hits`,
-/// `Metrics::pipeline_cache_misses`), which count nothing where the driver left them invalid.
-/// `origin` keeps a call that made its pipeline, which is `part` (`Origin::creations`).
+/// `create`'s `vkCreateComputePipelines` or `vkCreateGraphicsPipelines` call of one pipeline, which
+/// every pipeline of the device but its first compile's is made by and which that compile comes
+/// before (`crate::first_compile`), its create info chaining the
+/// `VkPipelineCreationFeedbackCreateInfo` it is given (Vulkan 1.3's, so every device of the floor
+/// takes it), which asks for the whole pipeline's feedback and no stage's and changes nothing the
+/// call makes. The call's time is counted (`Metrics::pipeline_creation_nanos`,
+/// `Metrics::pipeline_creation_max_nanos`), kept with `origin` where it is among the device's
+/// slowest (`Counters::slow_pipelines`), and where it made the pipeline, its feedback's flags
+/// (`Metrics::pipeline_cache_hits`, `Metrics::pipeline_cache_misses`), which count nothing where
+/// the driver left them invalid. `origin` keeps a call that made its pipeline, which is `part`
+/// (`Origin::creations`).
 /// Beside what the call made, its time in nanoseconds where it made the pipeline and no feedback
 /// says the cache answered it, else none; and whether its feedback says the cache did not.
 pub(crate) fn timed_creation(
@@ -2084,6 +2145,7 @@ pub(crate) fn timed_creation(
     (origin, part): (&Origin, PipelinePart),
     create: impl FnOnce(&mut vk::PipelineCreationFeedbackCreateInfo<'_>) -> Created,
 ) -> (Created, u64, bool) {
+    crate::first_compile::before(core);
     let mut feedback = vk::PipelineCreationFeedback::default();
     let mut chained =
         vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
@@ -2164,7 +2226,8 @@ pub(crate) fn interface(
     let mut imageblock = None;
     let mut own = OwnMemory::Static(pipeline.metal_info.static_threadgroup_memory_length);
     let (mut open_cl_mode, mut copies_commands) = (false, false);
-    let (mut encodes, mut encoded, mut draws) = (false, Encoded::default(), Types::default());
+    let mut copies_dispatches = false;
+    let mut encodes = Stated::default();
     for dependency in &pipeline.dependencies {
         match dependency.fact {
             RuntimeFact::LocalSizeConstraint { multiple } => multiples.push(multiple),
@@ -2208,11 +2271,12 @@ pub(crate) fn interface(
             // A copy of a render command, which leaves out the pipeline state of a command that
             // sets its own: refused at the dispatch while such a command lives.
             RuntimeFact::CommandCopies => copies_commands = true,
-            // What it encodes of dispatches that no record holds, which its dispatch joins to the
+            // A copy of a dispatch, whose dispatch gives the buffers it may write what the buffers
+            // it may read hold.
+            RuntimeFact::DispatchCopies => copies_dispatches = true,
+            // What it encodes that no command's record holds, which its dispatch joins to the
             // buffers it may write.
-            fact if encoded.state(fact) => encodes = true,
-            // Likewise of draws.
-            fact if draws.state(fact) => {}
+            fact if encodes.state(fact) => {}
             // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
             // does not supply, and the refusal names it.
             fact => {
@@ -2227,7 +2291,7 @@ pub(crate) fn interface(
             .find(|&&(slot, _)| slot == index)
             .map_or(0, |&(_, mask)| mask)
     };
-    let uniform_masks = (views.iter())
+    let uniform_masks: Vec<(u32, u64)> = (views.iter())
         .filter(|&&(_, uniform)| uniform)
         .map(|&(slot, _)| (slot, mask_of(slot)))
         .collect();
@@ -2345,6 +2409,8 @@ pub(crate) fn interface(
                 (PushField::ConstantDataAddress, _) if stage.constant_data.is_some() => {
                     FieldValue::ConstantData
                 }
+                (PushField::TexelSwizzles, _) => FieldValue::TexelSwizzles,
+                (PushField::HandleLevels, _) => FieldValue::HandleLevels,
                 (
                     PushField::TextureRows(SlotRef {
                         stage: Stage::Kernel,
@@ -2423,6 +2489,7 @@ pub(crate) fn interface(
             SpecKey::TextureRows {
                 stage: Stage::Kernel,
             } => Constant::TextureRows,
+            SpecKey::CountedGroups => Constant::CountedGroups,
             _ => return Err(KernelInputKind::Specialization),
         };
         constants.push((constant.id, set));
@@ -2450,6 +2517,7 @@ pub(crate) fn interface(
     Ok(Interface {
         constant_data: stage.constant_data.clone().map(Constants::new),
         buffers,
+        slot_masks: masks_of(&fields, &uniform_masks),
         uniform_masks,
         reaches_textures: !textures.is_empty() || translated.reaches_unbound_handles,
         textures,
@@ -2464,11 +2532,13 @@ pub(crate) fn interface(
         constexprs,
         reads_unbound: translated.reads_unbound_resources || reads_records,
         copies_commands,
-        encodes: encodes.then_some(encoded),
-        reaches_commands: copies_commands || encodes || !draws.is_empty(),
-        draws,
+        copies_dispatches,
+        reaches_commands: copies_commands || copies_dispatches || !encodes.is_empty(),
+        encodes,
         handle_float_images: translated.handle_float_images,
         handle_float_writes: translated.handle_float_writes,
+        handle_texel_reads: translated.handle_texel_reads,
+        arrays: reads_arrays(&pipeline.layout.sets),
         planes: reads_second_planes(&pipeline.layout.sets),
         writes_unbound: translated.writes_unbound_resources || writes_records,
         writes_records: writes_records && !translated.writes_unbound_resources,
@@ -2486,6 +2556,7 @@ pub(crate) fn interface(
             .collect(),
         views,
         own_fields: of_each_dispatch(&fields),
+        buffer_fields: of_a_buffer(&fields),
         stage_in_region: (fields.iter())
             .any(|field| matches!(field.value, FieldValue::StageInRegion)),
         texture_fields: of_textures(&fields),
@@ -2502,8 +2573,37 @@ pub(crate) fn interface(
     })
 }
 
+/// Those of `fields` that take a bound buffer's address or its bounds.
+pub(crate) fn of_a_buffer(fields: &[Field]) -> Vec<Field> {
+    let of = |field: &&Field| {
+        matches!(
+            field.value,
+            FieldValue::BufferAddress { .. } | FieldValue::BufferBounds(_)
+        )
+    };
+    fields.iter().filter(of).copied().collect()
+}
+
+/// Each slot `fields` or `uniforms`, the uniform views' masks, hold to an alignment, with that less
+/// 1, once each: a slot's mask is one wherever it is named.
+pub(crate) fn masks_of(fields: &[Field], uniforms: &[(u32, u64)]) -> Vec<(u32, u64)> {
+    let named = (fields.iter()).filter_map(|field| match field.value {
+        FieldValue::BufferAddress { slot, mask } | FieldValue::BindOffset { slot, mask } => {
+            Some((slot, mask))
+        }
+        _ => None,
+    });
+    let mut masks: Vec<(u32, u64)> = (named.chain(uniforms.iter().copied()))
+        .filter(|&(_, mask)| mask != 0)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks
+}
+
 /// Those of `fields` a dispatch looks at a bound texture for before it runs: a bicubic sample's
-/// word, whose texture may be refused, and the levels and the run of level elements.
+/// word, whose texture may be refused, and the levels and the run of level elements, of a slot's
+/// texture and of those it may reach through a handle.
 pub(crate) fn of_textures(fields: &[Field]) -> Vec<Field> {
     let asks = |field: &&Field| {
         matches!(
@@ -2511,6 +2611,7 @@ pub(crate) fn of_textures(fields: &[Field]) -> Vec<Field> {
             FieldValue::BicubicTexels(_)
                 | FieldValue::TextureLevels(_)
                 | FieldValue::TextureLevelBase(_)
+                | FieldValue::HandleLevels
         )
     };
     fields.iter().filter(asks).copied().collect()
@@ -2620,6 +2721,13 @@ pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
 /// binds its pass's set 3 first (`crate::render_pass`).
 pub(crate) fn reads_input_attachments(sets: &[DescriptorSetLayout]) -> bool {
     (sets.iter()).any(|set| set.set == INPUT_ATTACHMENT_SET && !set.bindings.is_empty())
+}
+
+/// Whether a pipeline of `sets` reads set 1, the device's texture and sampler arrays
+/// (`crate::arrays`): a compute pipeline that does has it bound with it
+/// (`Building::bind_compute`). A render pass's first pipeline has it bound whether or not it does.
+pub(crate) fn reads_arrays(sets: &[DescriptorSetLayout]) -> bool {
+    (sets.iter()).any(|set| set.set == 1 && !set.bindings.is_empty())
 }
 
 /// Whether a pipeline of `sets` reads set 2, the second-plane array, which only a function lowered
@@ -2754,6 +2862,8 @@ impl ComputePipelineState {
     /// ([`new_compute_pipeline_state`](crate::Device::new_compute_pipeline_state)). A state with
     /// none makes nothing here. A kernel past the stage bound makes its main pipeline at the
     /// creation, so that the stage bound's refusal is the creation's, and makes nothing here.
+    /// A state made with `supportIndirectCommandBuffers` whose kernel's private memory passes
+    /// 16 KiB makes here the main pipeline of its commands too, where its descriptor holds one.
     ///
     /// It returns at once where the pipeline is made, or another thread is making it, so a
     /// second call does not make it again. A call while a texture of `BGRA10_XR` or
@@ -2780,6 +2890,13 @@ impl ComputePipelineState {
         let compiled = &self.inner.compiled;
         compiled.finish()?;
         let interface = &compiled.whole.interface;
+        // The commands of a kernel with a private arena run in rounds, on pipelines no dispatch of
+        // the encoder makes.
+        if self.support_indirect_command_buffers() && interface.private_arena.is_some() {
+            if let Some(commands) = self.inner.commands_content(false)? {
+                commands.finish()?;
+            }
+        }
         let reads = interface.extended_slots != 0 || interface.handle_float_images;
         if self.inner.extended() || !reads || !compiled.core.extended(true) {
             return Ok(());
@@ -2865,13 +2982,13 @@ impl ComputePipelineState {
             lengths: threadgroup_memory_lengths,
             imageblock: imageblock_size,
         };
-        let Some((kernel, module, local, lengths)) =
+        let Some((kernel, module, local, lengths, counted)) =
             compiled.dispatched(dispatch, size, set, Need::Prepare(self.inner.descriptor()))
         else {
             return Ok(made() > before);
         };
         let core = &compiled.core;
-        let variant = compiled.dispatch_key(module, local, lengths);
+        let variant = compiled.dispatch_key(module, local, lengths, counted);
         match kernel.make_ahead(core, variant, VariantStart::Ahead) {
             Ok(Some(nanos)) => core.counters.made_ahead(nanos),
             Err(error) if past_stage_bound(&error) => return Err(error),
@@ -2926,9 +3043,9 @@ impl ComputePipelineState {
             lengths: threadgroup_memory_lengths,
             imageblock: imageblock_size,
         };
-        let (kernel, module, local, lengths) =
+        let (kernel, module, local, lengths, counted) =
             compiled.dispatched(dispatch, size, set, Need::Key)?;
-        let variant = compiled.dispatch_key(module, local, lengths);
+        let variant = compiled.dispatch_key(module, local, lengths, counted);
         Some((variant, kernel.is_made(&variant)))
     }
 
@@ -2994,7 +3111,58 @@ impl ComputePipelineState {
     /// other, and runs the commands of an indirect command buffer
     /// ([`ComputeCommandEncoder::execute_commands_in_buffer`](crate::ComputeCommandEncoder::execute_commands_in_buffer)).
     pub fn support_indirect_command_buffers(&self) -> bool {
-        self.inner.for_commands
+        self.inner.command.is_some()
+    }
+
+    /// `gpuResourceID`: what a program writes into an argument buffer's `compute_pipeline_state`
+    /// member for a kernel to give commands of an indirect command buffer
+    /// (`compute_command::set_compute_pipeline_state`). A number that no other state made for
+    /// indirect command buffers has in the process, a [`RenderPipelineState`](crate::RenderPipelineState)
+    /// among them; 0 for a state made without `supportIndirectCommandBuffers`, which no command
+    /// takes.
+    ///
+    /// A command whose state a kernel sets runs under a state whose ID was asked for before its
+    /// execution was encoded. As with Metal, the program keeps the state until the
+    /// command buffers that run it have completed. A state made again in a later process has
+    /// another ID, unless the consumer gives it the one it had
+    /// ([`set_gpu_resource_id`](Self::set_gpu_resource_id)).
+    pub fn gpu_resource_id(&self) -> u64 {
+        self.name();
+        u64::from(self.command_word())
+    }
+
+    /// No Metal counterpart: gives the state `id` as its
+    /// [`gpu_resource_id`](Self::gpu_resource_id), one granted for it
+    /// ([`Device::grant_pipeline_state_ids`](crate::Device::grant_pipeline_state_ids)): the number
+    /// a program's bytes hold of the state this is made again for. It counts as asked for from
+    /// now, so a kernel's commands run under the state.
+    ///
+    /// Err: [`Refusal::PipelineStateId`] of
+    /// [`PipelineStateIdCause::Unflagged`](crate::PipelineStateIdCause::Unflagged) for a state made
+    /// without `supportIndirectCommandBuffers`, whose ID is 0, and of
+    /// [`PipelineStateIdCause::Numbered`](crate::PipelineStateIdCause::Numbered) for one that has a
+    /// number: it was given one, its ID was asked for, or a command was given it. The state is as it
+    /// was, and the answer holds `id`, still granted.
+    pub fn set_gpu_resource_id(&self, id: PipelineStateId) -> Result<(), PipelineStateIdRefused> {
+        state_ids::give(self.inner.command.as_ref(), id)?;
+        self.name();
+        Ok(())
+    }
+
+    /// Notes that the program has the state's ID, once.
+    fn name(&self) {
+        let inner = &self.inner;
+        if let (Some(_), Some(indirect)) = (&inner.command, &inner.core().indirect) {
+            inner
+                .named
+                .get_or_init(|| indirect.named_states.add(&self.inner));
+        }
+    }
+
+    /// The word a command's record names it by (`IndirectDispatchLayout::state`); 0 for a state
+    /// made without `supportIndirectCommandBuffers`.
+    pub(crate) fn command_word(&self) -> u32 {
+        self.inner.command.as_ref().map_or(0, StateId::word)
     }
 
     /// No Metal counterpart: bitmasks `(used, writable)` of buffer slots (`0..31`) that dispatches
@@ -3166,7 +3334,8 @@ impl ComputePipelineState {
                 compiled: Arc::new(compiled),
                 tag: AtomicU64::new(0),
                 numbered: Numbered::default(),
-                for_commands: false,
+                command: None,
+                named: OnceLock::new(),
                 commands: Made::default(),
                 source: None,
                 taken: Mutex::new(LastUsed::new(MEMO_ENTRIES)),
@@ -3459,7 +3628,8 @@ impl Compiled {
     }
 
     /// The key of the dispatches that run `module` at workgroup size `local` with threadgroup
-    /// memory `lengths`: its [`DispatchVariant`]. An observing kernel's ragged grids have one
+    /// memory `lengths`, their threadgroups counted by the GPU alone where `counted`: its
+    /// [`DispatchVariant`]. An observing kernel's ragged grids have one
     /// module there, [`Module::Partial`], whether the size runs that variant or it on emulated
     /// SIMD groups: the size decides which, so no two pipelines share a key, and a key read before
     /// the variant is lowered, which alone says which sizes it runs, is the key read after.
@@ -3468,28 +3638,31 @@ impl Compiled {
         module: Module,
         local: [u32; 3],
         lengths: Lengths,
+        counted: bool,
     ) -> DispatchVariant {
         DispatchVariant {
             content: self.id,
             module: module.keyed(),
             local,
             lengths,
+            counted,
         }
     }
 
     /// What a dispatch of `dispatch` at threadgroup size `size`, with the encoder's threadgroup
     /// memory lengths and imageblock size `set`, runs, decided as the dispatch decides it: its
-    /// kernel, its module, its workgroup size and its kernel's threadgroup memory lengths and
-    /// imageblock size. None where the dispatch refuses its threadgroup size, its variant or its
-    /// threadgroup memory, where the encoder refuses the imageblock size of a kernel that reaches
-    /// one, or where it records nothing (a grid with no threads, a kernel that writes no memory).
+    /// kernel, its module, its workgroup size, its kernel's threadgroup memory lengths and
+    /// imageblock size, and whether it runs in rounds ([`Constant::CountedGroups`]). None where the
+    /// dispatch refuses its threadgroup size, its variant or its threadgroup memory, where the
+    /// encoder refuses the imageblock size of a kernel that reaches one, or where it records
+    /// nothing (a grid with no threads, a kernel that writes no memory).
     fn dispatched(
         &self,
         dispatch: Dispatch,
         size: [u32; 3],
         set: Sizes<'_>,
         need: Need<'_>,
-    ) -> Option<(&Kernel, Module, [u32; 3], Lengths)> {
+    ) -> Option<(&Kernel, Module, [u32; 3], Lengths, bool)> {
         let interface = &self.whole.interface;
         if size_checked(interface, size).is_err() || !interface.has_effects {
             return None;
@@ -3505,7 +3678,8 @@ impl Compiled {
         let (choice, module, kernel) = decide(self, direct, size, need).ok()?;
         let lengths =
             threadgroup_memory(kernel, set, choice.local, (self.static_length(), max)).ok()?;
-        Some((kernel, module, choice.local, lengths))
+        let counted = kernel.interface.private_arena.is_some() && direct.is_none();
+        Some((kernel, module, choice.local, lengths, counted))
     }
 }
 
@@ -3631,13 +3805,14 @@ impl Kernel {
     }
 
     /// [`pipeline`](Self::pipeline) of the variant of `content` that runs `module` at workgroup size
-    /// `local`, for a kernel that takes no threadgroup memory argument and no imageblock, whose
-    /// variants differ in nothing else: where one of its cells holds it and its threadgroup takes
-    /// at most `max` bytes of memory. `None` elsewhere: its whole key looks it up.
+    /// `local`, in rounds where `counted`, for a kernel that takes no threadgroup memory argument
+    /// and no imageblock, whose variants differ in nothing else: where one of its cells holds it
+    /// and its threadgroup takes at most `max` bytes of memory. `None` elsewhere: its whole key
+    /// looks it up.
     #[inline]
     pub(crate) fn bare_in_cells(
         &self,
-        (content, module, local): (u64, Module, [u32; 3]),
+        (content, module, local, counted): (u64, Module, [u32; 3], bool),
         max: u32,
     ) -> Option<Twins> {
         let interface = &self.interface;
@@ -3647,7 +3822,10 @@ impl Kernel {
         }
         (self.variants.cells.iter())
             .map_while(OnceLock::get)
-            .find(|(key, _)| (key.content, key.module, key.local) == (content, module, local))
+            .find(|(key, _)| {
+                (key.content, key.module, key.local, key.counted)
+                    == (content, module, local, counted)
+            })
             .map(|&(_, pipeline)| pipeline)
     }
 
@@ -3790,6 +3968,7 @@ impl Kernel {
                 Constant::MultiRegion => u32::from(variant.module == Module::Tiles),
                 Constant::TexelWords => u32::from(words),
                 Constant::TextureRows => 1,
+                Constant::CountedGroups => u32::from(variant.counted),
             })
             .flat_map(u32::to_ne_bytes)
             .collect();
@@ -3803,6 +3982,7 @@ impl Kernel {
             flags: self.interface.stage_flags,
             subgroup: self.interface.required_subgroup_size,
             planes: self.interface.planes,
+            size: Size::of(self.interface.views.len()),
             ids,
             data,
         }
@@ -3827,7 +4007,8 @@ impl Kernel {
         let interface = &self.interface;
         let size = interface.required_subgroup_size.unwrap_or(0);
         let states = u64::from(interface.stage_flags.as_raw()) << 32 | u64::from(size);
-        Some(Key::of(words).and(states).and(u64::from(interface.planes)))
+        let layout = Size::of(interface.views.len()).word(interface.planes);
+        Some(Key::of(words).and(states).and(u64::from(layout)))
     }
 
     /// The `VkPipeline` of `variant`, its words twin's where `twin`.
@@ -3866,7 +4047,10 @@ impl Kernel {
                 let mut info = vk::ComputePipelineCreateInfo::default()
                     .flags(flags)
                     .stage(stage)
-                    .layout(core.pipeline_layout((self.interface.planes, false)));
+                    .layout(core.kernel_layout(
+                        Size::of(self.interface.views.len()),
+                        self.interface.planes,
+                    ));
                 let mut robustness = kernel_robustness(core);
                 if let Some(robustness) = &mut robustness {
                     info = info.push_next(robustness);

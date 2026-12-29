@@ -49,7 +49,7 @@ use crate::air::Entry;
 use crate::budget::{tree_bytes, Growth, Meter};
 use crate::device::function_storage;
 use crate::device::requirements::VkLimit;
-use crate::device::subgroup::{self, SimdClass, SubgroupRequirement, Tier};
+use crate::device::subgroup::{self, SimdClass, SubgroupModel, SubgroupRequirement, Tier};
 use crate::device::DeviceProfile;
 use crate::error::{
     invariant, Capability, DiagName, Error, Feature, IdentityCause, ImageblockCause, LowerFamily,
@@ -215,14 +215,16 @@ pub struct FamilyPlans {
 }
 
 impl FamilyPlans {
-    /// Call `f` with each value instruction `id` (`inst`) of `body` reads where it stands, as
-    /// the families lower it: none for an instruction that emits nothing (a planned index
-    /// extension, or a `ptrtoint` whose bits go only into forwarding cells); the value a forwarding
-    /// `extractvalue` forwards, instead of its aggregate; the values a saturation is computed from
-    /// (`arith::saturate`), instead of its operands; and otherwise each operand, a use of an index
-    /// extension reading the extension's narrow operand. A typed access whose chain takes its `getelementptr`'s index operands reads those
-    /// too. A phi reads nothing where it stands: its copies read at the end of each incoming block
-    /// ([`FamilyPlans::incoming_reads`]).
+    /// Call `f` with each value instruction `id` (`inst`) of `body` reads where it stands, as the
+    /// families lower it: none for an instruction that emits nothing (a planned index extension, a
+    /// `ptrtoint` whose bits go only into forwarding cells, or a store whose bytes nothing reads);
+    /// the value a forwarding `extractvalue` forwards, instead of its aggregate; the values a
+    /// saturation is computed from (`arith::saturate`), instead of its operands; the handle whose
+    /// resource ID a store writes, instead of the `ptrtoint` of it that it stores
+    /// (`access::handle::written`); and otherwise each operand, a use of an index extension reading
+    /// the extension's narrow operand. A typed access whose chain takes its `getelementptr`'s index
+    /// operands reads those too. A phi reads nothing where it stands: its copies read at the end of
+    /// each incoming block ([`FamilyPlans::incoming_read`]).
     ///
     /// This is the one hook for what an instruction reads: the block-crossing values (`select`),
     /// each block's imports and the predicated walk's reloads (`lower::emit`), and the predicated
@@ -258,6 +260,7 @@ impl FamilyPlans {
             .index_extensions
             .iter()
             .chain(&self.access.cell_bits)
+            .chain(&self.access.unread_stores)
         {
             mark(id, ReadIndex::READS_NOTHING);
         }
@@ -266,6 +269,9 @@ impl FamilyPlans {
         }
         for &id in self.access.typed_indices.keys() {
             mark(id, ReadIndex::TYPED_INDICES);
+        }
+        for &id in &self.access.data_handles {
+            mark(id, ReadIndex::WRITES_HANDLE);
         }
         ReadIndex { flags }
     }
@@ -292,6 +298,12 @@ impl FamilyPlans {
                 return s.for_each_value(|v| f(read(v)));
             }
         }
+        if named(id, ReadIndex::WRITES_HANDLE) {
+            if let Some((handle, ptr)) = access::handle::written(body, &self.access, id) {
+                f(read(handle));
+                return f(read(ptr));
+            }
+        }
         let forwarded = if named(id, ReadIndex::FORWARDED) {
             arith::aggregate::forwarded(&self.arith, id)
         } else {
@@ -310,28 +322,11 @@ impl FamilyPlans {
         }
     }
 
-    /// Call `f` with each value the parallel copy on the edge from block `from` into phi `phi`
-    /// reads at the end of `from`, `v` being the phi's incoming value on that edge: the values a
-    /// member-wise phi's assembly reads, or else `v`, a use of an index extension reading the
-    /// extension's narrow operand. The phi counterpart of [`FamilyPlans::reads`].
-    pub fn incoming_reads(
-        &self,
-        body: &Body,
-        values: ValueIndex,
-        (phi, v, from): (InstId, Value, crate::air::ir::BlockId),
-        mut f: impl FnMut(Value),
-    ) {
-        let read = |v: Value| access::index::read_value(body, &self.access, v);
-        match arith::aggregate::incoming(&self.arith, phi, from) {
-            Some(build) => {
-                let mut reads = Vec::new();
-                build.reads(&mut reads);
-                for r in reads.into_iter().filter_map(|r| values.value(r)) {
-                    f(read(r));
-                }
-            }
-            None => f(read(v)),
-        }
+    /// The value the parallel copy into a phi reads at the end of an incoming block, `v` being the
+    /// phi's incoming value on that edge: `v`, or for an index extension its narrow operand. The phi
+    /// counterpart of [`FamilyPlans::reads`].
+    pub fn incoming_read(&self, body: &Body, v: Value) -> Value {
+        access::index::read_value(body, &self.access, v)
     }
 }
 
@@ -350,6 +345,8 @@ impl ReadIndex {
     const FORWARDED: u8 = 2;
     /// A typed access that reads its GEP's index operands (`access::AccessPlan::typed_indices`).
     const TYPED_INDICES: u8 = 4;
+    /// A store of a handle's resource ID (`access::AccessPlan::data_handles`).
+    const WRITES_HANDLE: u8 = 8;
 
     /// Whether a plan of kind `bit` may name instruction `id`.
     fn names(&self, id: InstId, bit: u8) -> bool {
@@ -442,6 +439,9 @@ pub struct SelectCx<'a> {
     pub push: BTreeSet<PushField>,
     /// Runtime facts the function depends on, on the ledger as [`charge_facts`] charges them.
     pub facts: BTreeSet<RuntimeFact>,
+    /// The bytes of the boxes the selected strategies hold (`Strategy::boxed_bytes`), on the
+    /// ledger with the facts.
+    boxed: usize,
     pub precision: BTreeSet<PrecisionNote>,
     /// The descriptors the families' selections use, per kind (checked against the per-stage
     /// limits once the access family has chosen its slot forms).
@@ -476,6 +476,16 @@ pub struct SelectCx<'a> {
 }
 
 impl<'a> SelectCx<'a> {
+    /// The subgroup facts the function runs under: the profile's, a post-tessellation vertex
+    /// function's vertex stage being Vulkan's tessellation evaluation stage.
+    pub fn subgroups(&self) -> SubgroupModel {
+        let model = &self.profile.fields().subgroup;
+        match self.families.tessellation.eval {
+            Some(_) => model.of_evaluation(),
+            None => *model,
+        }
+    }
+
     /// Whether the function holds its buffers to what its accesses state
     /// (`LoweringInputs::stated_alignments`): a kernel on a device that binds its buffers, where
     /// the view of a bound buffer has one element size, so an access of 16 bytes is one only where
@@ -566,14 +576,6 @@ impl<'a> SelectCx<'a> {
     /// family's, every other value's the arith family's. Both families own their legality, so
     /// this routing never changes when they grow.
     pub fn lowered_repr(&self, v: Value, ty: TypeId) -> Result<DemoteTy, Error> {
-        // A member-wise phi is the composite of its members' representations, or, with none,
-        // refused as its planning was.
-        if let Some(d) = arith::aggregate::phi_repr(&self.families.arith, v) {
-            return Ok(d.clone());
-        }
-        if let Some(e) = arith::aggregate::phi_refusal(&self.families.arith, v) {
-            return Err(e);
-        }
         // An intersect result is the ray tracing family's record.
         if let Some(record) = raytracing::result_repr(self, v) {
             return record;
@@ -955,12 +957,6 @@ fn route(cx: &SelectCx<'_>, id: InstId, inst: &Inst) -> Route {
         }
         InstKind::ICmp { a, .. } if is_ptr(cx, *a) => Route::Family(LowerFamily::Access),
         InstKind::Select { t, .. } if is_ptr(cx, *t) => Route::Family(LowerFamily::Access),
-        // A merge of handle words is a handle's (`access::handle`'s word webs).
-        InstKind::Select { .. } | InstKind::Freeze(_)
-            if access::handle::is_word(&cx.families.access, Value::Inst(id)) =>
-        {
-            Route::Family(LowerFamily::Access)
-        }
         // A field of an intersect result is the ray tracing family's, and so is its primitive-data
         // pointer carried through an aggregate.
         InstKind::ExtractValue { agg, .. }
@@ -1013,10 +1009,10 @@ fn select_inst(
 ) -> Result<Strategy, Error> {
     Ok(match family {
         LowerFamily::Arith => Strategy::Arith(arith::select(cx, at, inst, m)?),
-        LowerFamily::Access => Strategy::Access(access::select(cx, at, inst, m)?),
-        LowerFamily::Texture => Strategy::Texture(texture::select(cx, at, inst, m)?),
+        LowerFamily::Access => Strategy::Access(Box::new(access::select(cx, at, inst, m)?)),
+        LowerFamily::Texture => Strategy::Texture(Box::new(texture::select(cx, at, inst, m)?)),
         LowerFamily::Sampler => Strategy::Sampler(sampler::select(cx, at, inst)?),
-        LowerFamily::Simd => Strategy::Simd(simd::select(cx, at, inst, m)?),
+        LowerFamily::Simd => Strategy::Simd(Box::new(simd::select(cx, at, inst, m)?)),
         LowerFamily::Barrier => Strategy::Barrier(sync::barrier::select(cx, at, inst)?),
         LowerFamily::MemoryModel => Strategy::Barrier(sync::memory_model::select(cx, inst)?),
         LowerFamily::Fragment => Strategy::Fragment(fragment::select(cx, at, inst)?),
@@ -1210,6 +1206,7 @@ pub fn select(
             .map(|stack| RuntimeFact::CallStackDepth { depth: stack.depth })
             .chain(inputs.open_cl_mode.then_some(RuntimeFact::OpenClMode))
             .collect(),
+        boxed: 0,
         // Private memory past the floor rests on no measurement, as does a group operation in a
         // branch no measurement says Metal speculates. A rate-map decoder canon compiled is Apple's
         // over Metal's bytes: no note.
@@ -1296,10 +1293,11 @@ fn select_entry(
     result
 }
 
-/// Charge to `m` the growth of the facts `cx` holds since `held` last charged them (`tree_bytes`
+/// Charge to `m` the growth of the facts and the strategies' boxes `cx` holds since `held` last charged them (`tree_bytes`
 /// of each entry).
 fn charge_facts(cx: &SelectCx<'_>, held: &mut Growth, m: &mut Meter) -> Result<(), Error> {
-    let footprint = tree_bytes(cx.facts.len(), std::mem::size_of::<RuntimeFact>());
+    let footprint =
+        tree_bytes(cx.facts.len(), std::mem::size_of::<RuntimeFact>()).saturating_add(cx.boxed);
     held.charge_to(footprint, m)?;
     Ok(())
 }
@@ -1399,10 +1397,12 @@ fn select_body(
     // The primitive-data stores nothing reads back, before any store.
     raytracing::plan_unread_stores(cx, m)?;
     select_params(cx)?;
-    // The member-wise phis' representations, before any use of one is selected.
-    arith::aggregate::plan_phis(cx, m)?;
     // The `half` chains' operations held at `float` precision, before any of them is selected.
     cx.families.arith.held_at_float = arith::half_chain::plan(cx, m)?;
+    // The differences computed the other way round, before any of them is selected.
+    cx.families.arith.turned = arith::difference::plan(cx, m)?;
+    // The running sums computed in two parts, before any of their steps is selected.
+    cx.families.arith.running = arith::running::plan(cx, m)?;
 
     for (b, block) in body.blocks.iter() {
         for id in block.inst_ids() {
@@ -1419,13 +1419,14 @@ fn select_body(
                 Route::Family(f) => select_inst(cx, id, inst, f, m)
                     .map_err(|e| named_image_call(cx, inst, f, e))
                     .map(|s| {
+                        cx.boxed = cx.boxed.saturating_add(s.boxed_bytes());
                         if let Some(slot) = strategy.get_mut(vid.index()) {
                             *slot = Some(s);
                         }
                     }),
                 Route::Control => match &inst.kind {
-                    InstKind::Phi { .. } => cx
-                        .lowered_repr(Value::Inst(id), inst.ty)
+                    InstKind::Phi { .. } => arith::aggregate::refuse_supplier(cx, inst)
+                        .and_then(|()| cx.lowered_repr(Value::Inst(id), inst.ty))
                         .map(|t| phis.push((vid, t))),
                     InstKind::Ret(v) => stage_io::select_return(cx, id, *v),
                     InstKind::Switch { v, cases, .. } => {
@@ -1445,20 +1446,6 @@ fn select_body(
     // Four word stores of one block at consecutive words of one slot, once each is selected.
     access::quad::plan(cx, body, &mut strategy, m)?;
 
-    // Each member-wise phi's value on each edge, assembled from values emission produces.
-    {
-        let located_phi = |(e, phi): (Error, InstId)| match body
-            .blocks
-            .iter()
-            .find(|(_, blk)| blk.inst_ids().any(|i| i == phi))
-        {
-            Some((b, _)) => located(e, cx, b.raw(), phi),
-            None => e,
-        };
-        let produced = |v: Value| produced(cx, &strategy, v);
-        let incoming = arith::aggregate::plan_incoming(cx, &produced, m).map_err(located_phi)?;
-        cx.families.arith.incoming = incoming;
-    }
     // Operands of terminators must be values emission can produce, in their lowered
     // representation. A parameter reaching here was planned by its family (`select_params`
     // refuses every used parameter its family cannot produce).
@@ -1504,9 +1491,8 @@ fn select_body(
 
     // Block-crossing values: an instruction result used outside its block; a phi's incoming
     // value is used at the end of its incoming block (the parallel copy). What an instruction or a
-    // copy reads is `FamilyPlans::reads` and `FamilyPlans::incoming_reads` (an index extension's
-    // narrow operand; the value a forwarding `extractvalue` forwards; a member-wise phi's members),
-    // the hooks `lower::emit` imports and the predicated walk demotes and reloads through. A result
+    // copy reads is `FamilyPlans::reads` and `FamilyPlans::incoming_read` (an index extension's
+    // narrow operand; the value a forwarding `extractvalue` forwards), the hooks `lower::emit` imports and the predicated walk demotes and reloads through. A result
     // whose strategy yields no value (the read sampler; an aggregate that holds a pointer) has
     // nothing to carry: each of its users was selected above, and either ignores it (a texture
     // read, an `extractvalue` that the memory analysis resolves) or was refused.
@@ -1524,10 +1510,7 @@ fn select_body(
             match &inst.kind {
                 InstKind::Phi { incoming, .. } => {
                     for (v, from) in incoming.iter() {
-                        cx.families
-                            .incoming_reads(body, values, (id, *v, *from), |r| {
-                                uses.push((r, from.raw()))
-                            });
+                        uses.push((cx.families.incoming_read(body, *v), from.raw()));
                     }
                 }
                 _ => cx
@@ -1597,14 +1580,14 @@ fn finish(
     simd::partly_live(&mut cx, &sel.strategy, m)?;
     simd::whole_quads(&mut cx, &sel.strategy, m)?;
     simd::finish(&mut cx, m)?;
-    tessellation::finish(&mut cx)?;
     sync::memory_model::finish(&mut cx)?;
     arith::finish(&mut cx, m)?;
 
     // An object function's partial threadgroups read its region; so do a kernel's under its input.
     mesh::plan_partial_groups(&mut cx)?;
-    // A kernel an indirect command dispatches reads its regions of its command's record.
-    stage_io::record::plan_kernel(&mut cx);
+    // A kernel an indirect command dispatches, and a mesh render pipeline's function one draws
+    // with, reads its regions of its command's record.
+    stage_io::record::plan_own(&mut cx);
     let slots = access::finish_slots(&mut cx, m)?;
     if let Some(body) = (cx.entry.module.func(cx.entry.func)).and_then(|f| f.body.as_ref()) {
         cx.families.access.joined = access::joined::plan(&cx, &sel.strategy, body, m)?;
@@ -1633,7 +1616,7 @@ fn finish(
     // `Direct` tier pins the device's widest mode (`simd::widest_pin`) emulates them on every
     // dispatch, which no variant selects, unless the emulated tier refuses it below or the kernel
     // keeps the pin (`widest_pin`, a plan made again past its driver's stage bound).
-    let model = &p.fields().subgroup;
+    let model = &cx.subgroups();
     let variant = cx.inputs.emulated_simdgroups && stage == Stage::Kernel;
     // A kernel whose every cross-lane operation stays inside its quad takes its quads from the
     // subgroup at the size the device gives, where the device's narrowest size is below 32: no
@@ -1672,9 +1655,9 @@ fn finish(
     // The threadgroup arena's words, now that every access and the tier are known.
     access::local::choose_words(&mut cx, tier);
     let requirement = if cx.families.simd.quad_free {
-        subgroup::quad_requirement(stage, &p.fields().subgroup)
+        subgroup::quad_requirement(stage, model)
     } else {
-        subgroup::requirement(tier, stage, &p.fields().subgroup)
+        subgroup::requirement(tier, stage, model)
     };
     let dispatch = match stage {
         Stage::Kernel | Stage::Object | Stage::Mesh => Some(dispatch::plan_kernel(&mut cx, tier)?),
@@ -1745,7 +1728,9 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// vertex function that writes `[[render_target_array_index]]` stores `Layer` 0
 /// (`PushField::RenderTargetArrayLength`); the address of the runtime's memory that holds a
 /// kernel's private arena past the floor (`PushField::PrivateArenaAddress`), and of the
-/// pipeline's constant data (`PushField::ConstantDataAddress`); the draw's viewport
+/// pipeline's constant data (`PushField::ConstantDataAddress`); the address of the texture
+/// buffers' swizzle table (`PushField::TexelSwizzles`) and of the textures' level table
+/// (`PushField::HandleLevels`); the draw's viewport
 /// count, at or past which a vertex function that writes `[[viewport_array_index]]` stores
 /// `ViewportIndex` 0 (`PushField::ViewportCount`); the draw's viewport depth range, which a
 /// vertex function under the depth range fold folds into its position
@@ -1822,6 +1807,8 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::RenderTargetArrayLength
         | PushField::PrivateArenaAddress
         | PushField::ConstantDataAddress
+        | PushField::TexelSwizzles
+        | PushField::HandleLevels
         | PushField::ViewportCount
         | PushField::DepthRangeFold
         | PushField::ViewportFold

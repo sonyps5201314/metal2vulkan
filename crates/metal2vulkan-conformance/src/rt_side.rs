@@ -23,6 +23,11 @@
 //! sampler state it made, and of each upload into a 32-bit float depth or a multisample texture's
 //! 16-bit depth (`upload_note`), by the codes the suite's allowances name
 //! (`metal2vulkan-degrade-<kind>`).
+//!
+//! A state a command of an indirect command buffer set is one of those, whether or not the command
+//! runs: each is a state the CPU set, since a function that sets a command's state is the
+//! translator's refusal. A command a function encodes draws or dispatches with the state the CPU
+//! set on it, or with the encoder's.
 
 use crate::case::{
     Answer, ArgumentSlot, Bindings, Failure, Handle, SamplerSpec, ShaderSource, Side,
@@ -40,6 +45,7 @@ use crate::transcript::{Negative, Value};
 use ash::vk;
 use metal2vulkan::device::{ApiVersion, DeviceDescription, VkFeature};
 use metal2vulkan::metal::PixelFormat;
+use metal2vulkan_devtools::waits::{brought, process_cpu, HANGS};
 use metal2vulkan_runtime as rt;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -78,9 +84,12 @@ mod surface_turns;
 mod table_draws;
 mod tables;
 mod tiled_textures;
+#[cfg(all(test, m2v_cpu_icd))]
+mod waits;
 mod work;
 
-/// How long a wait for a command buffer waits before the side records that it never returned.
+/// How long a wait for a command buffer waits before the side records that it never returned, on a
+/// host that does not hold the work up ([`waited_for`]).
 pub(crate) const WAIT: Duration = Duration::from_secs(60);
 
 /// The bytes the command-buffer facts' one blit fills, as the other sides fill.
@@ -158,8 +167,9 @@ impl RtDevice {
             options.pipeline_cache_dir = cache.map(std::path::Path::to_path_buf);
             match rt::Device::new(&physical, options) {
                 Ok(device) => {
-                    let looped = (device.translator().profile().enabled().features)
-                        .contains(&VkFeature::AttachmentFeedbackLoopLayout);
+                    let features = &device.translator().profile().enabled().features;
+                    let looped = features.contains(&VkFeature::AttachmentFeedbackLoopLayout);
+                    let halves = features.contains(&VkFeature::ShaderFloat16);
                     let enabled: Vec<&std::ffi::CStr> = device
                         .extensions()
                         .iter()
@@ -176,6 +186,7 @@ impl RtDevice {
                     let form = runtime_form(looped, dma_bufs, modifiers);
                     let mut venue = venue(&instance, &physical, form);
                     venue.driver.push_str(layouts_form(unified));
+                    venue.driver.push_str(halves_form(halves));
                     for class in [rt::IndexClass::Texture, rt::IndexClass::Sampler] {
                         let range = class.range();
                         (device.grant_indices(class, range.start, range.end - range.start))
@@ -367,6 +378,21 @@ pub(crate) fn dma_buf_surfaces(
     unix && extensions.iter().all(|name| enabled.contains(name)) && exportable()
 }
 
+/// The handles a surface of `route` is asked of a device under, in turn, of those a host has: an NT
+/// handle on Windows and an fd elsewhere. A refusal names the last.
+pub(crate) fn surface_handles(
+    route: crate::case::SurfaceRoute,
+    windows: bool,
+) -> &'static [rt::ExportHandle] {
+    match (windows, route) {
+        (true, _) => &[rt::ExportHandle::OpaqueWin32],
+        (false, crate::case::SurfaceRoute::VaApi) => {
+            &[rt::ExportHandle::DmaBuf, rt::ExportHandle::OpaqueFd]
+        }
+        (false, crate::case::SurfaceRoute::Nvidia) => &[rt::ExportHandle::OpaqueFd],
+    }
+}
+
 /// Whether `physical`'s buffers of the floor's usage (`rt::floor::BUFFER_USAGE`) export as a
 /// dma-buf (`vkGetPhysicalDeviceExternalBufferProperties`), the runtime's query of the same.
 ///
@@ -424,6 +450,16 @@ pub(crate) fn layouts_form(unified: bool) -> &'static str {
     match unified {
         true => "",
         false => ", without unified image layouts",
+    }
+}
+
+/// What a venue's description says last of the runtime's `half` there: where the device's creation did
+/// not enable `shaderFloat16`, a `half` is a 32-bit float rounded after each operation. It stands
+/// behind the driver, as [`layouts_form`]'s phrase does, and covers venues as that one does.
+pub(crate) fn halves_form(sixteen: bool) -> &'static str {
+    match sixteen {
+        true => "",
+        false => ", without 16-bit floats",
     }
 }
 
@@ -550,10 +586,11 @@ pub struct RtSide<'a> {
     /// The fence of the command being encoded ([`crate::render::Fenced`]): its handle, and whether
     /// the encoder waits for it and updates it.
     fencing: Option<(Handle, bool, bool)>,
-    /// The pipelines the case dispatched, whose precision notes [`Side::announced`] answers.
+    /// The pipelines the case dispatched, or a command it encoded set, whose precision notes
+    /// [`Side::announced`] answers.
     dispatched: BTreeSet<usize>,
-    /// The render pipeline states a pass the case encoded set, whose precision notes
-    /// [`Side::announced`] answers too.
+    /// The render pipeline states a pass, or a command of an indirect command buffer, the case
+    /// encoded set, whose precision notes [`Side::announced`] answers too.
     drawn: BTreeSet<usize>,
     /// The static notes of what a pass the case encoded set beside its pipeline states: a depth
     /// bias other than 0 (`RenderCommandEncoder::DEPTH_BIAS_NOTE`), a draw of lines or a line
@@ -655,6 +692,37 @@ impl<'a> RtSide<'a> {
             cuts.wait(wait);
         }
         let _ = wait;
+    }
+
+    /// Whether a cut from here on would part an execution of indirect commands from a later change of
+    /// them on the GPU, which `asked` answers where a test has the side's work cut
+    /// (`crate::cut_work`): it is then kept whole while the pieces wait.
+    fn parts_a_change(&self, asked: impl FnOnce() -> bool) {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(cuts) = &self.cuts {
+            cuts.parts_a_change(asked());
+        }
+        let _ = asked;
+    }
+
+    /// How many command buffers the case's work was cut into so far, but for those it commits itself.
+    fn pieces_so_far(&self) -> usize {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(cuts) = &self.cuts {
+            return cuts.pieces_so_far();
+        }
+        0
+    }
+
+    /// Those of them from the place `first` on, in the order of the work: of a command buffer the case
+    /// encoded since, what lies ahead of the part it commits itself.
+    fn pieces_from(&self, first: usize) -> Vec<rt::CommandBuffer> {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(cuts) = &self.cuts {
+            return cuts.pieces_from(first);
+        }
+        let _ = first;
+        Vec::new()
     }
 
     /// Ahead of a case's own commit: commits those that waited for it.
@@ -833,6 +901,16 @@ impl<'a> RtSide<'a> {
             .ok_or_else(|| Failure::named("NoSuchHandle", format!("texture {}", handle.0)))
     }
 
+    fn held_kernel(&self, handle: Handle) -> Answer<&rt::ComputePipelineState> {
+        (self.pipelines.get(handle.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("pipeline {}", handle.0)))
+    }
+
+    fn held_drawing(&self, handle: Handle) -> Answer<&rt::RenderPipelineState> {
+        (self.render_pipelines.get(handle.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("render pipeline {}", handle.0)))
+    }
+
     fn held_library(&self, handle: Handle) -> Answer<&rt::Library> {
         (self.libraries.get(handle.0 as usize))
             .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", handle.0)))
@@ -948,9 +1026,18 @@ fn viewed(error: rt::Error) -> Failure {
 }
 
 /// The status word once `command_buffer`'s wait returned, or `None` where it did not within
-/// `bound`; the refusal's text where the runtime refused the wait. The runtime's wait has no
-/// bound, so it runs on a thread of its own, which a wait that never returns leaves behind.
+/// `bound`; the refusal's text where the runtime refused the wait. A host that holds up the work this
+/// process still does, as a CPU device's is, gets longer ([`brought`]).
 pub(crate) fn waited_for(command_buffer: &rt::CommandBuffer, bound: Duration) -> Option<String> {
+    waited_within(command_buffer, (bound, HANGS))
+}
+
+/// [`waited_for`] with [`brought`]'s limits. The runtime's wait has no bound, so it runs on a thread
+/// of its own, which a wait that never returns leaves behind.
+fn waited_within(
+    command_buffer: &rt::CommandBuffer,
+    limits: (Duration, Duration),
+) -> Option<String> {
     let (sent, received) = mpsc::channel();
     let waiting = command_buffer.clone();
     std::thread::spawn(move || {
@@ -960,7 +1047,10 @@ pub(crate) fn waited_for(command_buffer: &rt::CommandBuffer, bound: Duration) ->
         };
         let _ = sent.send(word);
     });
-    received.recv_timeout(bound).ok()
+    let word = brought(&received, limits, process_cpu).ok()?;
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    crate::cut_work::goes_on();
+    Some(word)
 }
 
 /// The runtime's descriptor of a query, each field as the query states it, a zero included, so
@@ -2043,8 +2133,6 @@ impl Side for RtSide<'_> {
         descriptor.lod_average = spec.lod_average;
         descriptor.max_anisotropy = spec.max_anisotropy;
         descriptor.compare_function = spec.compare_function;
-        descriptor.reduction_mode = spec.reduction_mode;
-        descriptor.lod_bias = spec.lod_bias;
         let index = self.on.next_index(rt::IndexClass::Sampler);
         let sampler = (self.on.device.new_sampler_state(&descriptor, index))
             .map_err(|error| Failure::of_rt(&error))?;
@@ -2283,6 +2371,15 @@ impl Side for RtSide<'_> {
         self.highest_signal(values)
     }
 
+    fn shared_event_handle_round_trip(
+        &mut self,
+        label: &str,
+    ) -> Answer<crate::shared_events::EventHandleRoundTrip> {
+        // As for the rising values: no label is kept, so none is set.
+        let _ = label;
+        self.event_handle_round_trip()
+    }
+
     fn shared_event_rises(&mut self, label: &str) -> Answer<crate::shared_events::EventRise> {
         // The runtime keeps no label to set: the side states none, and refuses its read-back.
         let _ = label;
@@ -2302,6 +2399,10 @@ impl Side for RtSide<'_> {
         states: crate::host_writes::States,
     ) -> Answer<crate::host_writes::HostWrites> {
         self.host_writes_behind_wait(states)
+    }
+
+    fn host_writes_beside_the_gpus(&mut self) -> Answer<crate::beside_writes::BesideWrites> {
+        self.writes_beside_the_gpus()
     }
 
     fn event_wait_behind_a_running_signal(
@@ -2524,6 +2625,15 @@ impl Side for RtSide<'_> {
         self.mesh_commands(commands)
     }
 
+    fn execute_mesh_commands(
+        &mut self,
+        targets: &[Handle],
+        commands: Handle,
+        used: &[Handle],
+    ) -> Answer<crate::case::PassOutcome> {
+        self.run_mesh_commands(targets, commands, used)
+    }
+
     fn visible_function_table(
         &mut self,
         caller: Handle,
@@ -2681,13 +2791,11 @@ impl Side for RtSide<'_> {
                     commands.push(handle);
                     self.held_commands(handle)?.gpu_resource_id()
                 }
-                ArgumentSlot::RenderPipeline(_) => {
-                    return Err(Failure::unavailable("MTLRenderPipelineState.gpuResourceID"));
+                ArgumentSlot::RenderPipeline(handle) => {
+                    self.held_drawing(handle)?.gpu_resource_id()
                 }
-                ArgumentSlot::ComputePipeline(_) => {
-                    return Err(Failure::unavailable(
-                        "MTLComputePipelineState.gpuResourceID",
-                    ));
+                ArgumentSlot::ComputePipeline(handle) => {
+                    self.held_kernel(handle)?.gpu_resource_id()
                 }
             };
             words.extend(word.to_le_bytes());
@@ -2738,21 +2846,10 @@ impl Side for RtSide<'_> {
             (spec.planes.iter().enumerate()).map(laid).collect()
         };
         let on = self.on;
-        let (handles, pitch_multiple, start_multiple) = match spec.route {
-            crate::case::SurfaceRoute::VaApi => (
-                &[
-                    rt::ExportHandle::DmaBuf,
-                    rt::ExportHandle::OpaqueFd,
-                    rt::ExportHandle::OpaqueWin32,
-                ][..],
-                256,
-                256,
-            ),
-            crate::case::SurfaceRoute::Nvidia => (
-                &[rt::ExportHandle::OpaqueFd, rt::ExportHandle::OpaqueWin32][..],
-                4,
-                1,
-            ),
+        let handles = surface_handles(spec.route, cfg!(windows));
+        let (pitch_multiple, start_multiple) = match spec.route {
+            crate::case::SurfaceRoute::VaApi => (256, 256),
+            crate::case::SurfaceRoute::Nvidia => (4, 1),
         };
         let make = |handle| {
             let planes = planes(on.next_index(rt::IndexClass::Texture));
@@ -2775,7 +2872,7 @@ impl Side for RtSide<'_> {
         };
         // The handles in turn, as a consumer takes the route its device lays in place: the first
         // surface made in place is kept, and where none is, the first made at all, in the copy
-        // form. A handle the platform or the device does not export is passed over. Measured: the
+        // form. A handle the device does not export is passed over. Measured: the
         // RX 550's dma-buf surfaces took the copy form and its opaque fd's were in place (53627),
         // and the RTX 3090's two-plane surfaces took the copy form under both (53626).
         let mut answer = make(handles[0]);

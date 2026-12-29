@@ -10,9 +10,9 @@
 //! constant-space arguments so:
 //! - where the twin compiles, the untyped entry compiles, passes L3, and lowers every access to the
 //!   same image instruction on the same set-1 arrays as the twin, in the same order (a sample, a
-//!   fetch, a read, a write, a size or level query). Only how each
-//!   handle's 8 bytes are read differs: through the buffer argument's own form, not the argument
-//!   buffer's address;
+//!   fetch, a read, a write). How each handle's 8 bytes are read differs, through the buffer
+//!   argument's own form, not the argument buffer's address, and so does a size or level query: no
+//!   metadata says which access the texture there has, so the untyped entry asks the array of each;
 //! - where the twin refuses (a device whose heap array lacks a storage read without a format), the
 //!   untyped entry refuses with the same feature and cause;
 //! - the resource facts of the two stage interfaces agree: texture writes, the resources reached
@@ -113,6 +113,14 @@ pub(super) fn image_accesses(words: &[u32]) -> Vec<(Op, BTreeSet<(u32, u32)>)> {
     accesses
 }
 
+/// Whether `op` asks an image its size or its levels.
+fn asks(op: Op) -> bool {
+    matches!(
+        op,
+        Op::ImageQuerySize | Op::ImageQuerySizeLod | Op::ImageQueryLevels
+    )
+}
+
 /// The resource facts of `a`'s stage interface that the two forms share.
 fn facts(a: &FunctionArtifact) -> String {
     let i = &a.interface;
@@ -176,9 +184,23 @@ fn an_untyped_buffer_s_handles_lower_as_its_typed_twin_s() {
                         link_and_validate(&b, &p).unwrap_or_else(|e| panic!("{twin}: {e}"));
                     let (ai, bi) = (image_accesses(&aw), image_accesses(&bw));
                     assert!(!bi.is_empty(), "{twin} on {run}: no image instruction");
+                    let told = |x: &[(Op, BTreeSet<(u32, u32)>)]| -> Vec<_> {
+                        x.iter().filter(|(op, _)| !asks(*op)).cloned().collect()
+                    };
                     assert_eq!(
-                        ai, bi,
+                        told(&ai),
+                        told(&bi),
                         "{what}: the image instructions differ from {twin}'s"
+                    );
+                    let asked = |x: &[(Op, BTreeSet<(u32, u32)>)]| -> BTreeSet<_> {
+                        (x.iter().filter(|(op, of)| asks(*op) && of.len() == 1))
+                            .flat_map(|(_, of)| of.clone())
+                            .collect()
+                    };
+                    let (ai, bi) = (asked(&ai), asked(&bi));
+                    assert!(
+                        ai.is_superset(&bi) && ai.len() > bi.len(),
+                        "{what}: asks {ai:?}, {twin} {bi:?}"
                     );
                     assert_eq!(facts(&a), facts(&b), "{what}: the interface facts differ");
                     compared += 1;
@@ -212,8 +234,9 @@ fn an_untyped_buffer_s_handles_lower_as_its_typed_twin_s() {
 /// every committed identity profile and form ([`runs`]):
 /// - the handle in a three-member pack beside the buffer's own pointer and a float, or in a pack
 ///   of one member: compiles, passes L3, and lowers every access as the direct load does;
-/// - the handle in one of two packs a helper returns from two branches (the buffer's handles at
-///   offsets 0 and 16): compiles, passes L3, and lowers every access as the direct load does;
+/// - the handle in one of two packs a helper returns from two branches or a `select` chooses (the
+///   buffer's handles at offsets 0 and 16): compiles, passes L3, and lowers every access as the
+///   direct load does;
 /// - `engine/ubh_returned_pack` (Metal's own form: the pack returned by value, its sampler loaded
 ///   through the packed pointer at offset 8): compiles and passes L3;
 /// - its typed twin, `engine/ubh_typed_returned_pack` (the same pack over an argument buffer whose
@@ -221,9 +244,8 @@ fn an_untyped_buffer_s_handles_lower_as_its_typed_twin_s() {
 ///   and passes L3.
 ///
 /// The kept refusals:
-/// - the handle read out of an aggregate loaded from the buffer, or out of a `select` of two
-///   packs: `Lowering(Arith)`, refused at the load (`PointerAggregateLoad`) or at the `select`
-///   (`PointerAggregateSelect`), which the arith family follows no member of
+/// - the handle read out of an aggregate loaded from the buffer: `Lowering(Arith)`, refused at the
+///   load (`PointerAggregateLoad`), which the arith family follows no member of
 ///   (`lower::arith::aggregate`);
 /// - the handle in one of two packs whose other texture is made from an integer, merged by a
 ///   `select` or by a helper's two returns: `Lowering(Access)`, `HandleUse`.
@@ -257,7 +279,6 @@ fn a_handle_a_helper_returns_in_an_aggregate_lowers_as_its_load() {
     let as_load = "lowers as the load";
     let compiled = "compiled";
     let arith_load = "refused Lowering(Arith) Some(Arith(PointerAggregateLoad))";
-    let arith_select = "refused Lowering(Arith) Some(Arith(PointerAggregateSelect))";
     let handle_use = "refused Lowering(Access) Some(Access(HandleUse))";
     let forms = [
         (
@@ -298,7 +319,7 @@ fn a_handle_a_helper_returns_in_an_aggregate_lowers_as_its_load() {
                 &pack_fn,
                 &format!("{word}{second}{packs}  %pp = select i1 %which, {PACK} %p1, {PACK} %p2\n  %7 = extractvalue {PACK} %pp, 0\n"),
             ),
-            arith_select,
+            as_load,
         ),
         (
             "a select of a pack and a pack holding an integer's texture",

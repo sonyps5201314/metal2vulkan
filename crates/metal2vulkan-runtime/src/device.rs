@@ -3,11 +3,12 @@
 
 use crate::arrays::Arrays;
 use crate::block::{Block, Claim};
+use crate::bound::Size;
 use crate::cache::{self, Caches};
 use crate::cache_thread::{self, CacheThread};
 use crate::command::DeviceLoss;
 use crate::complete::{self, Done};
-use crate::counters::{Counters, Gauge, Site};
+use crate::counters::{Counters, Gauge, Metric, Site};
 use crate::error::{Error, Refusal, ReplayGap};
 use crate::export::Exports;
 use crate::extension::{self, ConsumerFeature, DeviceExtension};
@@ -17,13 +18,14 @@ use crate::hazard::{HeapIds, Ids};
 use crate::import::Imports;
 use crate::indirect::Form;
 use crate::instance::{Instance, PhysicalDevice};
+use crate::kept::AddressHasher;
 use crate::kernel_map::KernelMap;
 use crate::made::Made;
-use crate::memory::{self, BlockId, BlockMappings, Memory, MemoryClass, Pool};
+use crate::memory::{self, BlockId, BlockMappings, Holds, Memory, MemoryClass, Pool};
 use crate::own_buffer::OwnBuffer;
 use crate::pass::ResolveModes;
 use crate::pipeline::{PUSH_STAGES, VOTE_BYTES};
-use crate::places::Places;
+use crate::places::{Fits, Places};
 use crate::positions::SamplePosition;
 use crate::reaper::{self, Job, Reaper};
 use crate::record::Recorders;
@@ -39,6 +41,7 @@ use metal2vulkan::metal::{ArgumentBuffersTier, ReadWriteTextureTier, TriangleFil
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, CString};
+use std::hash::BuildHasherDefault;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -91,6 +94,8 @@ pub struct Device {
 struct Shared {
     core: Arc<Core>,
     threads: Mutex<Threads>,
+    /// The runtime's own ([`Device::aside`]), whose end is not the device's.
+    aside: bool,
 }
 
 /// The runtime's threads, each until it is stopped.
@@ -116,9 +121,9 @@ enum Role {
     /// Not a runtime thread.
     None,
     Blocks,
-    /// The submit thread, which runs none of the consumer's code.
+    /// The submit thread: it runs the consumer's submitted handlers.
     Submit,
-    /// The completion thread: it runs the consumer's handlers and listeners.
+    /// The completion thread: it runs the consumer's other handlers and its listeners.
     Complete,
     /// The host thread: it runs them while the completion thread waits on the GPU or is inside one
     /// that stays.
@@ -234,7 +239,8 @@ thread_local! {
 
 impl Role {
     /// Whether the thread is one of the completion side's (`crate::complete`), which run the
-    /// consumer's handlers and listeners: none of them ends before each has returned from its own.
+    /// consumer's scheduled and completed handlers and its listeners: none of them ends before each
+    /// has returned from its own.
     fn completes(self) -> bool {
         matches!(self, Role::Complete | Role::Host | Role::Standby)
     }
@@ -245,15 +251,22 @@ pub(crate) fn on_completion_thread(core: &Arc<Core>) -> bool {
     role(core).completes()
 }
 
+/// Whether this thread is `core`'s submit thread: for a call the consumer makes, whether it is in a
+/// submitted handler of the device's, where nothing the call waits for could come.
+pub(crate) fn on_submit_thread(core: &Core) -> bool {
+    role(core) == Role::Submit
+}
+
 /// Whether this thread runs the handlers or listeners of any device.
 fn runs_handlers() -> bool {
-    SERVES.get().1.completes()
+    let role = SERVES.get().1;
+    role == Role::Submit || role.completes()
 }
 
 /// The role of this thread for `core`.
-fn role(core: &Arc<Core>) -> Role {
+fn role(core: &Core) -> Role {
     let (serves, role) = SERVES.get();
-    if serves == Arc::as_ptr(core) as usize {
+    if serves == std::ptr::from_ref(core) as usize {
         role
     } else {
         Role::None
@@ -281,6 +294,10 @@ pub(crate) struct Core {
     /// `every_device_gets_one_queue_and_presents_and_submits_on_it` hold it.
     pub(crate) queue: Mutex<vk::Queue>,
     pub(crate) memory_types: floor::MemoryTypes,
+    /// The memory type of the Private blocks taken for buffers alone, where a driver compresses
+    /// memory of the Private type under one of a buffer and a linear image over it and not under
+    /// the other ([`floor::uncompressed`]); `None` where they are Private memory as any other.
+    pub(crate) buffer_memory: Option<u32>,
     /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
     /// device's atom, and the command buffers in flight that may write Shared memory
     /// (`crate::coherence`). `None` where the Shared type is host-coherent, decided at the make:
@@ -384,7 +401,7 @@ pub(crate) struct Core {
     pub(crate) exports: Exports,
     /// The blocks the consumer holds handles of, by number ([`Block`]): each claim goes once its
     /// last handle drops, or at teardown.
-    pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
+    pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>, BuildHasherDefault<AddressHasher>>>,
     /// The blocks textures are placed in.
     pub(crate) places: Places,
     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
@@ -404,8 +421,9 @@ pub(crate) struct Core {
     /// on a device without the attachment feedback loop (`crate::bound`); none are made on
     /// another.
     pub(crate) input_sets: crate::bound::SetPools,
-    /// The one pipeline layout of every pipeline: the empty set 0, set 1, and the push window
-    /// over every stage, the translator's `DeviceProfile::push_window` bytes.
+    /// The pipeline layout of every pipeline but those named below: set 0 (empty, or, on a device
+    /// whose kernels bind their buffers, a kernel's every slot), set 1, and the push window over
+    /// every stage, the translator's `DeviceProfile::push_window` bytes.
     pub(crate) layout: vk::PipelineLayout,
     /// The pipeline layout of every pipeline whose functions read a second plane (set 2,
     /// `pipeline::SECOND_PLANE_SET` in the translator, of a texture of a format Metal holds in
@@ -413,6 +431,8 @@ pub(crate) struct Core {
     /// set or push recorded with either layout serves a pipeline of the other, set 2 aside.
     /// `None` where the device holds no set 2 layout (`Arrays`), which makes no such texture.
     pub(crate) planes_layout: Option<vk::PipelineLayout>,
+    /// The pipeline layouts of the kernels' pipelines ([`kernel_layout`](Self::kernel_layout)).
+    kernel_layouts: KernelLayouts,
     /// The pipeline layout of every render pipeline whose fragment function reads an input
     /// attachment (set 3, `pipeline::INPUT_ATTACHMENT_SET` in the translator): [`layout`]'s sets
     /// and push range with set 2 (the second-plane array's layout where the device holds it, else
@@ -463,6 +483,8 @@ pub(crate) struct Core {
     pub(crate) translator: metal2vulkan::device::Device,
     /// The lowered kernels on disk, and the pipeline cache every pipeline is made through, in parts.
     pub(crate) caches: Caches,
+    /// What every creation of a pipeline waits for.
+    pub(crate) first_compile: crate::first_compile::First,
     /// [`DeviceOptions::stage_memory_ceiling`], kept with a memory breach and compared at a make.
     pub(crate) stage_memory_ceiling: u64,
     /// [`DeviceOptions::host_memory_limit`], which each allocation that holds host memory is
@@ -628,6 +650,10 @@ pub struct DeviceOptions {
     /// (`Core::has_bug`) are those of a driver with the bug.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) driver_bugs: &'static [DriverBug],
+    /// For the device tests: driver-bug rows of the device's driver that do not apply, so the
+    /// device takes the path a row keeps it from.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) lifted_bugs: &'static [DriverBug],
     /// For the device tests: the view of a device that reports its features otherwise, taking
     /// some away. The floor's check decides on them as this leaves them (`floor::Queried`),
     /// so device creation enables none that is taken away, and the translator's description and
@@ -738,7 +764,11 @@ impl Device {
             view(&mut queried.features);
         }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        queried.driver_bugs.extend(options.driver_bugs);
+        {
+            let lifted = options.lifted_bugs;
+            queried.driver_bugs.retain(|bug| !lifted.contains(bug));
+            queried.driver_bugs.extend(options.driver_bugs);
+        }
         let capabilities = floor::decide(&queried).map_err(Error::BelowFloor)?;
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let capabilities = match options.memory {
@@ -904,7 +934,7 @@ impl Device {
                 (window, buffers, planes, inputs, fetch_elements),
             )
         };
-        let (memory_types, done, arrays, (layout, planes_layout, inputs_layout)) = match made {
+        let (memory_types, done, arrays, layouts) = match made {
             Ok(made) => made,
             Err(error) => {
                 // SAFETY: nothing made from the device is left.
@@ -912,6 +942,8 @@ impl Device {
                 return Err(error);
             }
         };
+
+        let (layout, planes_layout, inputs_layout, kernel_layouts) = layouts;
 
         // SAFETY: the device was made with one queue of `family`.
         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
@@ -966,7 +998,8 @@ impl Device {
                 // The translator's flags are its own `vk`'s: the same bits.
                 let raster = translator.metal_properties().raster_sample_counts.as_raw();
                 let raster = vk::SampleCountFlags::from_raw(raster);
-                crate::positions::Locations::offered(locations, raster).then(|| {
+                let unified = capabilities.unified_layouts;
+                crate::positions::Locations::offered(locations, raster, unified).then(|| {
                     crate::positions::Locations {
                         loader: ash::ext::sample_locations::Device::new(vk_instance, &device),
                         counts: locations.sample_location_sample_counts,
@@ -1049,6 +1082,8 @@ impl Device {
             });
         let lazily_allocated = crate::texture::lazily_allocated_memory_types(&capabilities.memory);
 
+        let buffer_memory = floor::uncompressed(&capabilities, memory_types);
+
         let work = Work::new();
         // SAFETY: the device was created with the floor's features.
         let alignment = unsafe { floor::buffer_requirements(&device) }.alignment;
@@ -1057,7 +1092,8 @@ impl Device {
             counters.clone(),
             granularity,
             alignment,
-        );
+        )
+        .apart(buffer_memory.is_some());
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         if options.idle_clock_held {
             pool.hold_idle_clock_from_making();
@@ -1081,6 +1117,7 @@ impl Device {
             consumer_features,
             queue,
             memory_types,
+            buffer_memory,
             coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
             device_local,
             lazily_allocated,
@@ -1125,7 +1162,7 @@ impl Device {
             settle: crate::settle::Settle::default(),
             turns: crate::turns::Turns::default(),
             exports,
-            claims: Mutex::new(HashMap::new()),
+            claims: Mutex::default(),
             places: Places::new(),
             zero_source: Made::default(),
             recorders: Recorders::new(family),
@@ -1139,6 +1176,7 @@ impl Device {
             input_sets: crate::bound::SetPools::new(crate::bound::Kind::Inputs),
             layout,
             planes_layout,
+            kernel_layouts,
             inputs_layout,
             arrays,
             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
@@ -1157,6 +1195,7 @@ impl Device {
             heap_ids: HeapIds::default(),
             translator,
             caches,
+            first_compile: Default::default(),
             stage_memory_ceiling: options.stage_memory_ceiling,
             host_memory_limit: options.host_memory_limit.unwrap_or(u64::MAX),
             stage_life: crate::stage::life(),
@@ -1173,6 +1212,7 @@ impl Device {
             shared: Arc::new(Shared {
                 core,
                 threads: Mutex::new(Threads::default()),
+                aside: false,
             }),
         };
         device.shared.core.counters.rise(Gauge::HandlesOut);
@@ -1350,7 +1390,9 @@ impl Device {
     /// count above 1 that [`supports_texture_sample_count`](Device::supports_texture_sample_count)
     /// answers, one set for every pixel, every sixteenth of a pixel from 0 to 15/16 (Metal's
     /// grid), and locations that may differ between the pipelines of one command buffer
-    /// (`variableSampleLocations`). False elsewhere, where a pass whose positions differ from the
+    /// (`variableSampleLocations`), and where every image stays in the general layout
+    /// (`unifiedImageLayouts`), without which a pass could not keep its depth at positions of its
+    /// own. False elsewhere, where a pass whose positions differ from the
     /// defaults is refused ([`Refusal::SamplePositions`]), as Metal refuses positions on a device
     /// that does not support them.
     pub fn programmable_sample_positions_supported(&self) -> bool {
@@ -1585,7 +1627,7 @@ impl Device {
         }
         let deadline = Instant::now().checked_add(timeout);
         let uploads = core.work.flush();
-        let own = on_completion_thread(core);
+        let own = on_completion_thread(core) || on_submit_thread(core);
         let idle = core.pool.await_retired(deadline, own)?
             && core.wait_progress(core.work.progress().max(uploads), deadline);
         match self.loss() {
@@ -1708,11 +1750,40 @@ impl Device {
     /// allocation the take made off a multiple of 16; [`Error::Vulkan`] where the device is out of
     /// memory or lost; [`Error::Quiesced`].
     pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
+        self.take_for(class, len, Holds::Anything)
+    }
+
+    /// No Metal counterpart: takes a block as [`Device::take_block`] does, of which the consumer
+    /// says that it places buffers alone in it, Managed buffers' device copies among them, and no
+    /// heap ([`HeapRange`](crate::HeapRange)). Textures over those buffers
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)) are no heap's, and are made as over
+    /// any buffer. The block is the class's memory as any other, but on a device whose driver may
+    /// keep a buffer's memory and a linear image over it compressed under one and not under the
+    /// other ([`DriverBug::AliasCompression`]): there, where
+    /// the device has such a type on the same memory heap, a Private block taken so is of a memory
+    /// type the driver never compresses, which no optimal image can be placed in, so the textures
+    /// over its buffers and the buffers read each other's bytes.
+    ///
+    /// The word holds on every device: a heap placed in the block is refused
+    /// ([`Refusal::BuffersOnlyBlock`]) whether or not the driver has the fault.
+    /// [`BlockInfo::buffers_only`](crate::BlockInfo::buffers_only) answers it, and
+    /// [`BlockCaptureInfo::buffers_only`](crate::BlockCaptureInfo::buffers_only) carries it to a
+    /// replay.
+    ///
+    /// Err: as [`Device::take_block`].
+    pub fn take_buffer_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
+        self.take_for(class, len, Holds::Buffers)
+    }
+
+    /// A block of `class` for `len` bytes that the consumer places what `holds` says in
+    /// ([`Device::take_block`]).
+    fn take_for(&self, class: MemoryClass, len: u64, holds: Holds) -> Result<Block, Error> {
         let core = &self.shared.core;
         if core.closed() {
             return Err(Error::Quiesced);
         }
-        let memory = core.take_memory(class, len, Site::take(class))?;
+        let site = Site::take(class);
+        let memory = (core.pool).take(core, class, len, core.max_block_len, site, holds)?;
         let info = memory.info();
         let block = memory::Block::new(memory, Arc::clone(core));
         Ok(Block::claim(core, info, block))
@@ -1721,7 +1792,8 @@ impl Device {
     /// No Metal counterpart: stops the runtime's threads and its GPU work, for a process that must
     /// end while a handle of the device is still out. True once the GPU went idle and every thread
     /// ended within `timeout`; false where the timeout passed first, or the call ran in a handler
-    /// or a listener (the completion side, whose threads run them, ends after they return).
+    /// or a listener (the completion side, whose threads run them, ends after they return, and so
+    /// does the submit thread, which runs the submitted ones).
     ///
     /// In order, each wait bounded by `timeout`: the submit thread submits what is ready, ends
     /// every command buffer it holds or has not yet submitted with
@@ -1796,9 +1868,47 @@ impl Device {
         Ok(())
     }
 
+    /// No Metal counterpart: frees now, on the calling thread, what the consumer gave back and no
+    /// work uses any longer, without waiting for the GPU: imported and exported blocks, each
+    /// import's `release` run right after its free, and the memory of released textures. Answers
+    /// how many allocations it freed.
+    ///
+    /// The runtime frees them by itself: one at a time, at a moment when no command buffer records
+    /// and none committed is due to be submitted, as a driver may hold a submission made during a
+    /// free for the rest of it, and at any time from one second after its last holder went (a
+    /// handle, a buffer, or a command buffer that keeps it). This call is for a consumer that needs
+    /// the pages, their mappings or the allocations' places at once.
+    ///
+    /// What work in flight may still use stays, for the runtime to free as that work completes. A
+    /// free another thread was in the middle of has ended too as this returns, though not
+    /// necessarily that import's `release`, which runs on the thread that freed it. From any
+    /// thread, a handler's and a listener's among them, that holds no lock a `release` takes; not
+    /// from a `release` itself, which makes no call into the runtime. After [`Device::quiesce`],
+    /// which freed them, it frees nothing and answers 0.
+    pub fn free_given_back(&self) -> usize {
+        let core = self.core();
+        match core.closed() {
+            true => 0,
+            false => memory::free_given_back_now(core),
+        }
+    }
+
     /// The core, for the objects made from the device.
     pub(crate) fn core(&self) -> &Arc<Core> {
         &self.shared.core
+    }
+
+    /// A handle of the runtime's own, which keeps the core and not the device: for a recording that
+    /// outlives its command buffer's commit (`crate::later`), as the program's last handle ends the
+    /// device while one is still to be made.
+    pub(crate) fn aside(core: &Arc<Core>) -> Device {
+        Device {
+            shared: Arc::new(Shared {
+                core: Arc::clone(core),
+                threads: Mutex::default(),
+                aside: true,
+            }),
+        }
     }
 
     /// Gives up this handle where it is not the last, which ends nothing; the last comes back,
@@ -1820,6 +1930,14 @@ impl Device {
     /// A block the consumer holds a handle of. Err: [`Error::NoSuchBlock`].
     pub(crate) fn block(&self, id: BlockId) -> Result<Arc<memory::Block>, Error> {
         self.shared.core.claimed(id)
+    }
+
+    /// The block a heap lies in, which the consumer holds. Err: [`Error::NoSuchBlock`];
+    /// [`Refusal::BuffersOnlyBlock`] for one taken for buffers alone.
+    pub(crate) fn heap_block(&self, id: BlockId) -> Result<Arc<memory::Block>, Error> {
+        let block = self.block(id)?;
+        block.memory.check_heap()?;
+        Ok(block)
     }
 }
 
@@ -1886,24 +2004,22 @@ pub(crate) fn stand_by(core: &Arc<Core>) {
 }
 
 /// Starts a runtime thread that serves `core` in `role`. One that runs the consumer's handlers or
-/// listeners has [`COMPILE_STACK`], as a handler may make a pipeline state. On macOS those and the
-/// submit thread have the user-initiated class (`user_initiated`): a commit and the handlers that
-/// follow it wait for them.
+/// listeners has [`COMPILE_STACK`], as a handler may make a pipeline state, and on macOS the
+/// user-initiated class (`user_initiated`): a commit and the handlers that follow it wait for it.
 fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Result<Runner, Error> {
     let ended = Arc::new(Ended::default());
     let ending = Ending(Arc::clone(&ended));
     let core = Arc::clone(core);
     let counters = core.counters.clone();
     let mut builder = thread::Builder::new().name(name.to_string());
-    if role.completes() {
+    let hands_on = role == Role::Submit || role.completes();
+    if hands_on {
         builder = builder.stack_size(COMPILE_STACK);
     }
-    #[cfg(target_os = "macos")]
-    let awaited = role == Role::Submit || role.completes();
     let handle = start(builder, &counters, move || {
         let _ending = ending;
         #[cfg(target_os = "macos")]
-        if awaited {
+        if hands_on {
             user_initiated();
         }
         SERVES.set((Arc::as_ptr(&core) as usize, role));
@@ -2014,7 +2130,8 @@ fn halt(
     idle &= finish(blocks, core, deadline, &mut left.blocks);
     // A scheduled or a submitted handler's quiesce answers false at once: what runs on the GPU may
     // wait for what the program does once that handler returned.
-    let ahead = role(core).completes() && crate::command::in_scheduled_handler();
+    let ahead =
+        on_submit_thread(core) || role(core).completes() && crate::command::in_scheduled_handler();
     if quiesce && !ahead {
         idle &= core.wait_progress(core.work.progress(), deadline);
     }
@@ -2047,8 +2164,9 @@ fn halt(
 /// Waits for a thread to end, up to `deadline`, and joins it once it has: true. A thread past the
 /// deadline is left running, not joined, its handle put in `left` for the teardown to join; so is
 /// this thread's own, which is never waited for by itself (every thread of the completion side where
-/// a handler or a listener quiesces on one, as none ends before it returns, and the reaper where it
-/// runs a teardown) and ends once the call returns.
+/// a handler or a listener quiesces on one, as none ends before it returns, the submit thread and
+/// those behind it, which it ends, where a submitted handler does, and the reaper where it runs a
+/// teardown) and ends once the call returns.
 fn finish(
     runner: Option<Runner>,
     core: &Arc<Core>,
@@ -2059,7 +2177,7 @@ fn finish(
         return true;
     };
     let own = role(core);
-    let behind = own.completes() && runner.role.completes();
+    let behind = (own.completes() || own == Role::Submit) && runner.role.completes();
     if own == runner.role || behind || !runner.ended.wait(deadline) {
         *left = Some(runner);
         return false;
@@ -2111,7 +2229,8 @@ fn join(core: &Arc<Core>, threads: Threads) {
 }
 
 /// The description of `raw` the translator is made of, with what device creation enables of
-/// `capabilities`: its Vulkan queries alone, so no driver or GPU identity, and no fact measured on
+/// `capabilities`: its Vulkan queries, and of the driver-bug rows the two the translator works
+/// around ([`DriverBug::QuantizeToF16`], [`DriverBug::CounterSums`]); no other driver or GPU identity, and no fact measured on
 /// one, applies. `Device::from_queries` makes the translator of it: a buffer argument is the
 /// guest's address of the buffer, a push field, and a texture or a sampler its resource ID.
 ///
@@ -2128,6 +2247,13 @@ unsafe fn description(
         unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
     described
         .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
+        .map(|mut description| {
+            description.quantize_to_f16_unusable =
+                (capabilities.driver_bugs).contains(&DriverBug::QuantizeToF16);
+            description.counter_sums_unusable =
+                (capabilities.driver_bugs).contains(&DriverBug::CounterSums);
+            description
+        })
         .map_err(Error::translation)
 }
 
@@ -2229,11 +2355,19 @@ unsafe fn objects(
         };
         // Each layout of the sets each takes, the second and third where the device holds their
         // sets; each made is destroyed where a later one fails.
-        let sets: [Option<Vec<vk::DescriptorSetLayout>>; 3] = [
+        let mut sets: Vec<Option<Vec<vk::DescriptorSetLayout>>> = vec![
             Some(arrays.set_layouts().to_vec()),
             arrays.planes_set_layouts().map(|sets| sets.to_vec()),
             arrays.inputs_set_layouts().map(|sets| sets.to_vec()),
         ];
+        // Then a smaller size's, and the same with set 2, for each.
+        for size in arrays.smaller_set_layouts() {
+            sets.push(size.map(|sets| sets.to_vec()));
+            sets.push(
+                size.zip(arrays.planes_layout())
+                    .map(|([first, second], planes)| vec![first, second, planes]),
+            );
+        }
         let mut made: Vec<Option<vk::PipelineLayout>> = Vec::new();
         let mut failed = None;
         for sets in &sets {
@@ -2250,6 +2384,11 @@ unsafe fn objects(
                 made[0].expect("the layout of every pipeline"),
                 made[1],
                 made[2],
+                std::array::from_fn(|size| {
+                    let own = |planes| made.get(3 + 2 * size + planes).copied().flatten();
+                    let whole = made[0].expect("the layout of every pipeline");
+                    [own(0).unwrap_or(whole), own(1).or(made[1]).unwrap_or(whole)]
+                }),
             )),
             Some(result) => {
                 for layout in made.into_iter().flatten() {
@@ -2279,13 +2418,18 @@ unsafe fn objects(
 }
 
 /// The device's pipeline layouts ([`objects`]): the one of every pipeline, the one of the
-/// pipelines whose functions read a second plane, where the device holds set 2's layout, and the
-/// one of the pipelines whose fragment function reads an input attachment, where it holds set 3's.
+/// pipelines whose functions read a second plane, where the device holds set 2's layout, the
+/// one of the pipelines whose fragment function reads an input attachment, where it holds set 3's,
+/// and those of the smaller sizes of set 0.
 type Layouts = (
     vk::PipelineLayout,
     Option<vk::PipelineLayout>,
     Option<vk::PipelineLayout>,
+    KernelLayouts,
 );
+
+/// By the size of set 0 in it (`crate::bound::Size`) and whether set 2 is after it, a pipeline layout.
+type KernelLayouts = [[vk::PipelineLayout; 2]; Size::SLOTS.len()];
 
 /// The device's limits a dispatch or a render encoder's state is checked against.
 pub(crate) struct EncoderLimits {
@@ -2409,6 +2553,18 @@ impl Core {
             (true, Some(layout), _, _) | (_, _, true, Some(layout)) => layout,
             _ => self.layout,
         }
+    }
+
+    /// The layout of the pipelines of the kernels whose set 0 is of `size`, and of the sets bound for
+    /// them: of one that reads set 2 where `planes`. On a device whose kernels bind their buffers a
+    /// smaller size has its own, [`layout`](Self::layout)'s push range and set 1 under a set 0 of the
+    /// size's slots, and [`planes_layout`](Self::planes_layout)'s set 2 after them where the device
+    /// holds it; every other is the layout of every pipeline, as
+    /// [`pipeline_layout`](Self::pipeline_layout). A push recorded with any of the device's layouts
+    /// serves a pipeline of each; a set serves those of one size.
+    #[inline(always)]
+    pub(crate) fn kernel_layout(&self, size: Size, planes: bool) -> vk::PipelineLayout {
+        self.kernel_layouts[size.at()][usize::from(planes)]
     }
 
     /// The digest of what the device enabled that a compiled stage can depend on
@@ -2563,6 +2719,32 @@ impl Core {
         }
     }
 
+    /// The memory type of the allocations of `store`.
+    pub(crate) fn store_type(&self, store: memory::Store) -> u32 {
+        match (store, self.buffer_memory) {
+            (memory::Store::Buffers, Some(index)) => index,
+            _ => self.memory_type(store.class()),
+        }
+    }
+
+    /// Why the driver may keep `block` compressed under a linear image and not under its buffer, or
+    /// the other way ([`DriverBug::AliasCompression`]), as the metric that counts a texture over a
+    /// buffer in it, one of a heap where `heap`; `None` where it may not: the row does not apply,
+    /// the block is no Private one of the pool, or its memory is the host's or of the type kept for
+    /// buffers alone.
+    pub(crate) fn compresses_under(&self, block: &Memory, heap: bool) -> Option<Metric> {
+        let compressible = block.class == MemoryClass::Private
+            && block.pooled()
+            && !block.spilled()
+            && self.pool.store_of(block) != memory::Store::Buffers
+            && self.has_bug(DriverBug::AliasCompression);
+        compressible.then_some(match (self.buffer_memory, heap) {
+            (None, _) => Metric::TexturesOverCompressibleNoType,
+            (Some(_), true) => Metric::TexturesOverCompressibleHeap,
+            (Some(_), false) => Metric::TexturesOverCompressibleBlock,
+        })
+    }
+
     /// The error an allocation of `class` in its own type is to fail with, before the driver is
     /// called: the device tests' stand-in for a full device, which only they set. A Private one
     /// fails out of device memory while [`fail_private`](crate::tests::stands::Stands::fail_private) counts, a Shared one
@@ -2617,7 +2799,7 @@ impl Core {
         self.unified_memory
     }
 
-    /// A block of `class` for `len` bytes ([`Pool::take`]).
+    /// A block of `class` for `len` bytes of the runtime's own buffers ([`Pool::take`]).
     ///
     /// Err: what [`Pool::take`] returns; [`Limit::BlockLen`](crate::Limit::BlockLen) past the
     /// device's longest allocation or buffer.
@@ -2627,7 +2809,24 @@ impl Core {
         len: u64,
         site: Site,
     ) -> Result<Memory, Error> {
-        self.pool.take(self, class, len, self.max_block_len, site)
+        self.pool
+            .take(self, class, len, self.max_block_len, site, Holds::Buffers)
+    }
+
+    /// A texture block of `len` bytes, a Private block, with a place for an image that asks for
+    /// `fits` ([`Pool::take`]).
+    ///
+    /// Err: as [`take_memory`](Self::take_memory).
+    pub(crate) fn take_texture_block(&self, len: u64, fits: Fits) -> Result<Memory, Error> {
+        let (class, site) = (MemoryClass::Private, Site::TextureBlock);
+        (self.pool).take(
+            self,
+            class,
+            len,
+            self.max_block_len,
+            site,
+            Holds::Images(fits),
+        )
     }
 
     /// A block the consumer holds a handle of. Err: [`Error::NoSuchBlock`].
@@ -2676,6 +2875,9 @@ pub struct RawDevice<'a> {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        if self.aside {
+            return;
+        }
         // The last handle is gone, and the teardown starts.
         self.core.counters.fall(Gauge::HandlesOut);
         let threads = self.take_threads();
@@ -2758,33 +2960,32 @@ impl Drop for Core {
         unsafe { self.own.destroy(self) };
         // SAFETY: the device is idle; nothing reads the ring.
         let ring_blocks = unsafe { self.ring.destroy(&self.device) };
-        let zero_source = self.zero_source.take();
+        let mut owned: Vec<_> = self.arrays.tables.take().collect();
+        owned.extend(self.zero_source.take());
         // SAFETY: the device is idle, and nothing made from it is left but these objects.
-        let zero_source = unsafe {
+        let owned = unsafe {
             self.device.destroy_pipeline_layout(self.layout, None);
-            for layout in [self.planes_layout, self.inputs_layout]
+            let smaller = (self.kernel_layouts.into_iter().flatten())
+                .filter(|&layout| layout != self.layout && Some(layout) != self.planes_layout);
+            let others = [self.planes_layout, self.inputs_layout]
                 .into_iter()
-                .flatten()
-            {
+                .flatten();
+            for layout in others.chain(smaller) {
                 self.device.destroy_pipeline_layout(layout, None);
             }
             self.arrays.destroy(&self.device, &self.counters);
             self.done.destroy(&self.device);
-            let zero_source = match zero_source {
-                Some(own) => {
-                    own.destroy(&self.device);
-                    true
-                }
-                None => false,
-            };
+            let owned = (owned.into_iter())
+                .map(|own| own.destroy(&self.device))
+                .count();
             self.device.destroy_device(None);
-            zero_source
+            owned
         };
-        // The ring's and the zero source's gauges fall last, once the `VkDevice` is destroyed:
+        // The ring's, the zero source's and the swizzle table's gauges fall last, once the `VkDevice` is destroyed:
         // where the block-maker thread made them, every gauge reads zero only when the teardown
         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
         // wait for that before it exits.
-        for _ in 0..ring_blocks + usize::from(zero_source) {
+        for _ in 0..ring_blocks + owned {
             self.counters.fall(Gauge::Blocks);
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);

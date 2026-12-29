@@ -12,8 +12,8 @@ use crate::device::description::{AllocationLimits, DeviceDescription};
 use crate::device::function_storage;
 use crate::device::metal::MetalDeviceProperties;
 use crate::device::profile::{
-    DescriptorCaps, DeviceProfile, EnabledCaps, FormatTable, FragmentCaps, ImageCaps, Independence,
-    LeafCaps, ProfileFields,
+    DescriptorCaps, DeviceProfile, EnabledCaps, Faults, FormatTable, FragmentCaps, ImageCaps,
+    Independence, LeafCaps, ProfileFields,
 };
 use crate::device::requirements::{
     ApiVersion, FloatControl, FloatWidth, FormatUsage, SubgroupOp, VkExtension, VkFeature, VkLimit,
@@ -60,9 +60,11 @@ impl Device {
     /// `shaderInt64`, which the identity domains need (`Unsupported{IdentityDomains}`).
     ///
     /// No identity decides anything: the description's `driver_id`, `driver_version`,
-    /// `vendor_id`, `device_id` and `device_name` are not read. The rasterizer splits clipped
-    /// coverage and the tessellator orders triangles as the device does (each module records its
-    /// static note, `PrecisionNote::ClippedCoverageSplit` and
+    /// `vendor_id`, `device_id` and `device_name` are not read; a fault the consumer knows its
+    /// driver to have it states as one ([`DeviceDescription::quantize_to_f16_unusable`],
+    /// [`DeviceDescription::counter_sums_unusable`]). The
+    /// rasterizer splits clipped coverage and the tessellator orders triangles as the device does
+    /// (each module records its static note, `PrecisionNote::ClippedCoverageSplit` and
     /// `PrecisionNote::TessellationTriangleOrder`), `InterpolateAtOffset` reads from the pixel's center as GLSL.std.450 states, and a thread's
     /// Function storage is the 16 KiB floor. Every stage output is 32-bit: a `half` color output
     /// reaches the device widened to `float`, whatever `storageInputOutput16` says.
@@ -88,7 +90,11 @@ impl Device {
         }
         crate::device::enables::check_invariants(&desc)?;
         identity_domains(&desc)?;
-        let profile = DeviceProfile::of(derive_fields(&desc), desc.pull_vertex_attributes);
+        let profile = DeviceProfile::of(
+            derive_fields(&desc),
+            Faults::of(&desc),
+            desc.pull_vertex_attributes,
+        );
         let metal = MetalDeviceProperties::derive(&profile, &desc.allocation);
         Ok(Device(Arc::new(DeviceInner {
             fingerprint: profile.fingerprint(),
@@ -200,6 +206,7 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
         pixel_interlock: has(VkFeature::FragmentShaderPixelInterlock),
         barycentric: has(VkFeature::FragmentShaderBarycentric),
         stencil_export: ext(VkExtension::ExtShaderStencilExport),
+        post_depth_coverage: ext(VkExtension::ExtPostDepthCoverage),
         sample_rate_shading: has(VkFeature::SampleRateShading),
         dual_src_blend: has(VkFeature::DualSrcBlend),
         independent_blend: has(VkFeature::IndependentBlend),
@@ -252,8 +259,7 @@ fn subgroup_model(desc: &DeviceDescription) -> SubgroupModel {
     let sg = &desc.subgroup;
     let control = desc.has(VkFeature::SubgroupSizeControl);
     let ops = OpBits(sg.supported_operations.as_raw() & OpBits(0xff).0);
-    let stage = |stage: Stage| {
-        let bit = vk_stage(stage).flags();
+    let facts = |bit: vk::ShaderStageFlags, workgroup: bool| {
         let pinnable = control
             && sg.required_size_stages.contains(bit)
             && sg.min_size > 0
@@ -274,15 +280,18 @@ fn subgroup_model(desc: &DeviceDescription) -> SubgroupModel {
                 }
             },
             pinnable,
-            full_subgroups: stage.has_workgroup() && desc.has(VkFeature::ComputeFullSubgroups),
+            full_subgroups: workgroup && desc.has(VkFeature::ComputeFullSubgroups),
         }
     };
+    let stage = |stage: Stage| facts(vk_stage(stage).flags(), stage.has_workgroup());
     SubgroupModel {
         vertex: stage(Stage::Vertex),
         fragment: stage(Stage::Fragment),
         kernel: stage(Stage::Kernel),
         object: stage(Stage::Object),
         mesh: stage(Stage::Mesh),
+        evaluation: facts(vk::ShaderStageFlags::TESSELLATION_EVALUATION, false),
+        evaluates: false,
         maximal_reconvergence: desc.has(VkFeature::ShaderMaximalReconvergence),
         uniform_control_flow: desc.has(VkFeature::ShaderSubgroupUniformControlFlow),
         quad_control: desc.has(VkFeature::ShaderQuadControl),
@@ -452,13 +461,22 @@ pub(crate) fn usage_class(usage: FormatUsage) -> UsageClass {
 fn enabled_caps(desc: &DeviceDescription) -> EnabledCaps {
     let sg = &desc.subgroup;
     let mut properties = BTreeSet::new();
-    for (stage, bit) in STAGE_BITS {
-        if sg.supported_stages.contains(bit.flags()) {
-            properties.insert(VkProperty::SubgroupStage(stage));
+    let evaluation = (
+        vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        VkProperty::SubgroupEvaluationStage,
+        VkProperty::RequiredSubgroupSizeEvaluationStage,
+    );
+    let stages = STAGE_BITS.map(|(stage, bit)| {
+        let listed = VkProperty::SubgroupStage(stage);
+        let pinned = VkProperty::RequiredSubgroupSizeStage(stage);
+        (bit.flags(), listed, pinned)
+    });
+    for (bit, listed, pinned) in stages.into_iter().chain([evaluation]) {
+        if sg.supported_stages.contains(bit) {
+            properties.insert(listed);
         }
-        if desc.has(VkFeature::SubgroupSizeControl) && sg.required_size_stages.contains(bit.flags())
-        {
-            properties.insert(VkProperty::RequiredSubgroupSizeStage(stage));
+        if desc.has(VkFeature::SubgroupSizeControl) && sg.required_size_stages.contains(bit) {
+            properties.insert(pinned);
         }
     }
     for op in SUBGROUP_OPS {

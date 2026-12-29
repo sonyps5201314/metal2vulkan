@@ -40,6 +40,7 @@ pub mod alpha_to_one_formats;
 pub mod api_probes;
 pub mod argument_encoder_crossings;
 pub mod argument_encoders;
+pub mod argument_graphs;
 pub mod argument_slices;
 pub mod argument_turns;
 pub mod asked_again;
@@ -47,11 +48,13 @@ pub mod asked_more;
 pub mod asked_once;
 pub mod astc_textures;
 pub mod attached_depth_reads;
+pub mod attachments_by_lot;
 pub mod attribute_choices;
 pub mod attribute_classes;
 pub mod attribute_formats;
 pub mod attribute_strides;
 pub mod authored_draws;
+pub mod beside_writes;
 pub mod bicubic_formats;
 pub mod bicubic_samples;
 pub mod bicubic_texel_classes;
@@ -83,9 +86,12 @@ pub mod color_hand_overs;
 pub mod color_write_masks;
 pub mod command_buffer_errors;
 pub mod command_buffer_facts;
+pub mod command_edits_by_lot;
 pub mod command_frames;
 pub mod command_pipelines;
 pub mod command_queues;
+pub mod command_state_orders;
+pub mod commands_behind_draws;
 pub mod compositor_frames;
 pub mod compositor_layers;
 pub mod compressed_blits;
@@ -102,6 +108,7 @@ pub mod compute_render_chains;
 pub mod compute_threadgroups;
 pub mod consumers_calls;
 pub mod copies_between_draws;
+pub mod copies_by_lot;
 pub mod copy_offsets;
 pub mod copy_out_strides;
 pub mod counted_limits;
@@ -113,8 +120,10 @@ pub mod depth_clear_codes;
 pub mod depth_colour_reads;
 pub mod depth_hand_overs;
 pub mod depth_layers;
+pub mod depth_level_writes;
 pub mod depth_past_range;
 pub mod depth_past_unit;
+pub mod depth_pyramids;
 pub mod depth_qualifiers;
 pub mod depth_resolve_pairs;
 pub mod depth_stencil_copies;
@@ -170,12 +179,16 @@ pub mod frame_queues;
 pub mod frame_rounds;
 pub mod frame_steps;
 pub mod frame_targets;
+pub mod freed_targets;
 pub mod fresh_contents;
 pub mod fresh_pipelines;
 pub mod function_bindings;
 pub mod function_constant_setters;
 pub mod function_constants_half3;
 pub mod function_facts;
+pub mod functions_by_lot;
+pub mod functions_linked_by_lot;
+pub mod functions_specialized_by_lot;
 pub mod gpu_frames;
 pub mod half_derivatives;
 pub mod half_output_blends;
@@ -183,6 +196,8 @@ pub mod half_read_nans;
 pub mod half_storage_writes;
 pub mod half_texel_nans;
 pub mod half_write_nans;
+pub mod handle_levels;
+pub mod handle_writes_by_commands;
 pub mod handler_probes;
 pub mod handler_waits;
 pub mod heap_facts;
@@ -197,6 +212,7 @@ pub mod host_rings;
 pub mod host_texels;
 pub mod host_writes;
 pub mod imageblock_cells;
+pub mod imageblock_lanes;
 pub mod imageblock_sizes;
 pub mod imageblock_slice_past_grid;
 pub mod imageblock_slices;
@@ -209,12 +225,15 @@ pub mod indirect_ranges;
 pub mod int_attributes;
 pub mod integer_color_outputs;
 pub mod integer_storage_writes;
+pub mod interpolant_types;
 pub mod kernel_encoded_commands;
 pub mod kernel_encoded_dispatches;
 pub mod kernel_words;
+pub mod large_overs;
 pub mod late_aspect_stores;
 pub mod layered_attachment_reads;
 pub mod layered_targets;
+pub mod layouts_by_lot;
 pub mod left_out_samples;
 pub mod less_used_forms;
 pub mod level_sizes;
@@ -223,6 +242,7 @@ pub mod line_multisample_coverage;
 pub mod linked_frames;
 pub mod linked_functions;
 pub mod long_command_buffers;
+pub mod long_copies;
 pub mod long_threadgroups;
 pub mod made_patches;
 pub mod managed_draws;
@@ -250,8 +270,10 @@ pub mod mesh_point_sizes;
 pub mod mesh_primitives;
 pub mod mesh_resources;
 pub mod mesh_simd_groups;
+pub mod meshes_by_lot;
 pub mod metadata_answers;
 pub mod metadata_draws;
+pub mod mixed_encoders_by_lot;
 pub mod multisample_reads;
 pub mod nan_integer_conversions;
 pub mod nearest_positions;
@@ -285,6 +307,7 @@ pub mod pass_unattached_between;
 pub mod pass_unattached_colors;
 pub mod passes_by_lot;
 pub mod patch_frames;
+pub mod payloads_by_lot;
 pub mod pipeline_descriptors;
 pub mod pipeline_facts;
 pub mod pipeline_functions;
@@ -300,6 +323,7 @@ pub mod place_actions;
 pub mod plane_textures;
 pub mod primitive_places;
 pub mod primitive_type_crossings;
+pub mod primitives_by_lot;
 pub mod private_render_state;
 pub mod program_probes;
 pub mod program_scope_answers;
@@ -320,6 +344,7 @@ pub mod ray_functions;
 pub mod read_through;
 pub mod read_write_tiers;
 pub mod reading_passes;
+pub mod reads_by_format;
 pub mod reconvergence;
 pub mod reflection_answers;
 pub mod refusals;
@@ -340,6 +365,7 @@ pub mod resolve_then_load;
 pub mod resource_facts;
 pub mod resource_probes;
 pub mod rgb10a2_srgb;
+pub mod rgbx_targets;
 pub mod rotated_planes;
 pub mod rotated_targets;
 pub mod sample_fills;
@@ -375,6 +401,7 @@ pub mod shared_creator_formats;
 pub mod shared_events;
 pub mod shared_exponent_draws;
 pub mod shared_exponent_storage;
+pub mod short_arms;
 pub mod signed_remainders;
 pub mod simdgroup_lockstep;
 pub mod slot_argument_samplers;
@@ -414,6 +441,7 @@ pub mod target_views;
 pub mod tessellation_crossings;
 pub mod tessellation_rendered;
 pub mod tessellation_sweeps;
+pub mod texel_swizzle_stages;
 pub mod texel_swizzles;
 pub mod texel_views;
 pub mod texel_words;
@@ -432,8 +460,11 @@ pub mod texture_uses;
 pub mod texture_view_casts;
 pub mod texture_views;
 pub mod textures;
+pub mod textures_by_lot;
 pub mod textures_not_made;
+pub mod textures_written_by_lot;
 pub mod threadgroup_start;
+pub mod threads_by_lot;
 pub mod tile_pipeline_descriptors;
 pub mod tile_pipeline_reflection;
 pub mod tile_threadgroups;
@@ -446,6 +477,7 @@ pub mod two_plane_heap_blits;
 pub mod two_plane_samples;
 pub mod two_plane_usages;
 pub mod unmatched_varyings;
+pub mod updated_texels;
 pub mod usage_flags;
 pub mod ushort_grid;
 pub mod vector_word_phases;
@@ -463,6 +495,7 @@ pub mod view_pairs;
 pub mod viewport_cuts;
 pub mod viewport_ends;
 pub mod viewport_maps;
+pub mod views_by_lot;
 pub mod visibility;
 pub mod visibility_counts;
 pub mod visibility_fetches;
@@ -471,6 +504,7 @@ pub mod visible_tables;
 pub mod volume_frames;
 pub mod whole_copy_aliases;
 pub mod whole_copy_pairs;
+pub mod whole_programs;
 pub mod wide_int_attributes;
 pub mod wide_points;
 pub mod words_and_slots;
@@ -549,6 +583,10 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(pipeline_option_reflection::all()),
         boxed(binary_archives::all()),
         boxed(bindings_by_lot::all()),
+        boxed(command_edits_by_lot::all()),
+        boxed(payloads_by_lot::all()),
+        boxed(command_state_orders::all()),
+        boxed(meshes_by_lot::all()),
         boxed(dynamic_libraries::all()),
         boxed(compute_pipeline_descriptors::all()),
         boxed(tile_pipeline_descriptors::all()),
@@ -601,6 +639,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(pixel_downscales::all()),
         boxed(half_write_nans::all()),
         boxed(half_read_nans::all()),
+        boxed(handle_levels::all()),
         boxed(read_through::all()),
         boxed(half_texel_nans::all()),
         boxed([denormal_word_fetches::all().remove(0)]),
@@ -682,6 +721,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([shared_events::handle_round_trip()]),
         boxed(event_orders::all()),
         boxed([host_writes::HostWritesBehindAWait]),
+        boxed([beside_writes::HostWritesBesideTheGpus]),
         boxed(fence_orders::all()),
         boxed([scheduled_handlers::handler_order()]),
         boxed([scheduled_handlers::WithAnEncoderOpen]),
@@ -718,6 +758,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(handler_probes::all()),
         boxed(resource_probes::all()),
         boxed(failed_stencil_tests::all()),
+        boxed(freed_targets::all()),
         boxed(option_pairs::all()),
         boxed(order_probes::all()),
         boxed(program_probes::all()),
@@ -759,6 +800,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         managed_first_bytes::all(),
         managed_naming::all(),
         boxed(drawn_objects::all()),
+        boxed(reads_by_format::all()),
         boxed(plane_textures::all()),
         boxed(host_texels::all()),
         boxed(surface_targets::all()),
@@ -793,6 +835,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(volume_frames::all()),
         boxed(many_command_buffers::all()),
         boxed(command_frames::all()),
+        boxed(commands_behind_draws::all()),
         boxed(fold_frames::all()),
         boxed(mesh_frames::all()),
         boxed(patch_frames::all()),
@@ -826,9 +869,18 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([fetch_commands::FetchCommands]),
         boxed([color_chains::ColorChains]),
         boxed([pyramid_steps::PyramidSteps]),
+        depth_pyramids::all(),
         boxed(srgb_fetch::all()),
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
+        boxed(short_arms::all()),
+        boxed(textures_by_lot::all()),
+        boxed(functions_specialized_by_lot::all()),
+        boxed(functions_linked_by_lot::all()),
+        boxed(argument_graphs::all()),
+        boxed(textures_written_by_lot::all()),
+        boxed(threads_by_lot::all()),
+        boxed(functions_by_lot::all()),
         boxed(programs::all()),
         boxed(fixture_programs::all()),
         boxed(fixture_draws::all()),
@@ -849,11 +901,14 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([sparse_read_through::SparseReadThrough]),
         boxed([srgb_storage_fragment_writes::SrgbStorageFragmentWrites]),
         boxed([storage_alias_writes::StorageAliasWrites]),
+        boxed(handle_writes_by_commands::all()),
         boxed(norm_specials::all()),
         norm_storage_writes::NormStorageWrites::all(),
+        texel_swizzle_stages::all(),
         texel_swizzles::all(),
         texel_views::all(),
         boxed(swizzled_storage::all()),
+        boxed(rgbx_targets::all()),
         rotated_targets::all(),
         rotated_planes::all(),
         boxed(sampler_filtering::all()),
@@ -927,12 +982,15 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(sample_turns::all()),
         boxed(asked_once::all()),
         boxed(draw_offsets::all()),
+        boxed(layouts_by_lot::all()),
         boxed(split_passes::all()),
         boxed(asked_again::all()),
         boxed(made_patches::all()),
         boxed(stored_fragments::all()),
         boxed(depth_layers::all()),
+        boxed([depth_level_writes::DepthLevelWrites]),
         boxed(buffer_texture_turns::all()),
+        boxed(large_overs::all()),
         boxed(asked_more::all()),
         boxed(one_pass_limits::all()),
         boxed(attribute_choices::all()),
@@ -941,9 +999,15 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(sampler_turns::all()),
         boxed(copies_between_draws::all()),
         seldom_forms::all(),
+        boxed(whole_programs::all()),
         quiet_words::all(),
         drawn_by_lot::all(),
         boxed(encoders_by_lot::all()),
+        copies_by_lot::all(),
+        views_by_lot::all(),
+        boxed(attachments_by_lot::all()),
+        boxed(primitives_by_lot::all()),
+        boxed(mixed_encoders_by_lot::all()),
         boxed(passes_by_lot::all()),
         boxed(viewport_ends::all()),
         boxed(left_out_samples::all()),
@@ -953,6 +1017,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(extended_range_depths::all()),
         boxed(words_and_slots::all()),
         boxed(worked_words::all()),
+        boxed(imageblock_lanes::all()),
         boxed(imageblock_slices::all()),
         boxed(view_pairs::all()),
         boxed(counted_limits::all()),
@@ -962,9 +1027,12 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(extended_range_offsets::all()),
         boxed(own_color_types::all()),
         boxed(refused_constants::all()),
+        boxed(long_copies::all()),
         boxed(quad_handles::all()),
         boxed(once_set_bindings::all()),
         boxed(forms_some_devices_refuse::all()),
+        boxed(updated_texels::all()),
+        boxed(interpolant_types::all()),
         viewport_cuts::all(),
         viewport_maps::all(),
     ];

@@ -18,14 +18,14 @@
 //!   address is its plan offset (a
 //!   constant `getelementptr` of one adds the plan's exact displacement); a `[[threadgroup(n)]]`
 //!   parameter is its region's offset, an `OpSpecConstantOp` of the specialized lengths before it;
-//! - a GEP adds its datalayout offsets in wrapping `u32` arithmetic, with the buffer family's
-//!   index rule (`access::gep_offset`); a GEP into an array field (`memory::provenance`'s **Array
-//!   fields**) in the private arena is the sink's offset, `2^32 − 1`, where any run-time index is
-//!   past its array (above `len − 1`), so no run reaches past the array whose bytes provenance
-//!   bounds the GEP to (an index past the array is undefined in Metal): no arena holds that
-//!   offset, so the access's containment check makes it a zero load or no store, as an access
-//!   past a private array is; `bitcast`, `addrspacecast`, and `freeze` copy the offset, and
-//!   `select` selects it (a constant side is its global's offset);
+//! - a GEP adds its datalayout offsets in wrapping `u32` arithmetic, with the buffer family's index
+//!   rule (`access::gep_offset`); a GEP into an array of pointers in the private arena
+//!   (`memory::provenance`'s **Array fields**) is the sink's offset, `2^32 − 1`, where any run-time
+//!   index is past its array (above `len − 1`), so no run reaches past the array whose bytes
+//!   provenance bounds the GEP to (an index past it is undefined in Metal): no arena holds that
+//!   offset, so the access's containment check makes it a zero load or no store; `bitcast`,
+//!   `addrspacecast`, and `freeze` copy the offset, and `select` selects it (a constant side is its
+//!   global's offset);
 //! - a constant `getelementptr` of a threadgroup global or of a closed constant global is the
 //!   global's offset plus the plan's exact displacement;
 //! - `icmp` of two pointers into one arena or one typed object compares their offsets, which are
@@ -156,8 +156,9 @@ use crate::spirv::ir::{
 };
 
 use super::emit::{gep_offset, index_u32};
-use super::extent::{self, swapped, Extent, Inside};
+use super::extent::{self, Extent, Inside};
 use super::{is_ptr_ty, operand, refuse, GepTerms, IndexForm, IndexedTerm};
+use crate::air::ir::bounds::{swapped, Numbers};
 
 /// Where a pointer points: an arena, or a typed object (by its index in the memory plan's
 /// `typed_allocas`, `const_globals` or `typed_shared`).
@@ -295,8 +296,8 @@ pub enum LocalStrategy {
         offset: u32,
     },
     /// `getelementptr` on an offset: `base + konst + Σ index · stride` (wrapping `u32`). A GEP
-    /// into an array field in the private arena is the sink's offset, `2^32 − 1`, where an index
-    /// is above its `limit`, its array's last element (`limits`, one a term).
+    /// into an array of pointers in the private arena is the sink's offset, `2^32 − 1`, where an
+    /// index is above its `limit`, its array's last element (`limits`, one a term).
     Gep {
         home: Home,
         base: LocalPtr,
@@ -682,6 +683,7 @@ fn flat_path(
     };
     Ok(TypedPath {
         steps: std::iter::once(leaf).chain(component).collect(),
+        alone: true,
     })
 }
 
@@ -1279,23 +1281,27 @@ pub fn param_value(
     match (off, &b.role) {
         (Some(c), ParamRole::Threadgroup(_)) => {
             let at = fb.module().const_value(c)?;
-            match cx
-                .plan
-                .families
-                .access
-                .local
-                .tg
-                .as_ref()
-                .map_or(0, |t| t.bias)
-            {
-                0 => Ok(at),
-                bias => {
-                    let bias = fb.u32_value(bias)?;
-                    fb.binary(BinOp::IAdd, at, bias)
-                }
-            }
+            threadgroup_value(cx, fb, at)
         }
         _ => Err(cx.fail(format!("parameter {} has no threadgroup region", b.param))),
+    }
+}
+
+/// The value of a pointer at byte offset `at` of the threadgroup arena: above it where some pointer
+/// into the arena may be null (`memory::plan::ArenaLayout::null_below`). Every place that makes an
+/// address of the arena goes through here, or adds the plan's bias (`memory::plan::ArenaLayout::bias`)
+/// to one it knows at translation time; an access takes it off again in [`arena_offset`].
+pub(super) fn threadgroup_value(
+    cx: &EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    at: SValue,
+) -> BResult<SValue> {
+    match (cx.plan.families.access.local.tg.as_ref()).map_or(0, |t| t.bias) {
+        0 => Ok(at),
+        bias => {
+            let bias = fb.u32_value(bias)?;
+            fb.binary(BinOp::IAdd, at, bias)
+        }
     }
 }
 
@@ -1548,7 +1554,10 @@ fn lined_up(
     m: &mut Meter,
 ) -> Result<Option<Vec<(ValueId, IndexForm)>>, Error> {
     let levels: Vec<alloca::DynLevel> = path.dynamic().collect();
-    if levels.is_empty() {
+    // Of several levels, an index past an inner one's end is an element of the next of the outer
+    // one, which the offset recovers.
+    let lined = matches!(ptr, Value::Inst(gep) if cx.memory.indices(gep).lined);
+    if levels.is_empty() || (levels.len() > 1 && !lined) {
         return Ok(None);
     }
     let Some((start, _, terms)) = based_gep(cx, ptr, m)? else {
@@ -1847,12 +1856,11 @@ pub fn select(
             use_home(cx, home, m)?;
             let base = local_ptr(cx, *base, home)?;
             let (konst, terms) = super::gep_offset(cx, *src_ty, indices)?;
-            // Provenance bounds a GEP into an array field to its array (`memory::provenance`):
+            // Provenance holds a GEP into an array of pointers to its array (`memory::provenance`):
             // in the private arena, whose objects lie side by side, an index past its array sends
-            // the access to the sink so no run reaches past the field. A typed object's access
-            // checks its levels itself (`memory::alloca`).
+            // the access to the sink so no run reaches past it.
             let limits = match home {
-                Home::Arena(Arena::Private) if cx.memory.is_array_gep(at) => {
+                Home::Arena(Arena::Private) if cx.memory.is_held_gep(at) => {
                     Some(array_limits(cx, *src_ty, indices)?)
                 }
                 _ => None,
@@ -1939,6 +1947,25 @@ pub fn select(
                 wide,
             }
         }
+        // A pointer read through one that is null alone, by a load no run reaches: provenance makes
+        // it null too, and the value stands for it.
+        InstKind::Load {
+            ptr,
+            volatile: false,
+            atomic: None,
+            ..
+        } if is_ptr_ty(cx, inst.ty) => {
+            let alone = |v: Value| cx.memory.roots_of(v) == Some(&[Root::Null]);
+            let home = home_of(cx, here).filter(|_| alone(here) && alone(*ptr));
+            let Some(home @ Home::Arena(_)) = home else {
+                return Ok(None);
+            };
+            use_home(cx, home, m)?;
+            LocalStrategy::Copy {
+                home,
+                of: LocalPtr::Offset(0),
+            }
+        }
         InstKind::Load {
             ptr,
             align,
@@ -2002,12 +2029,12 @@ fn int_width(cx: &SelectCx<'_>, ty: TypeId) -> Result<u8, Error> {
     }
 }
 
-/// Select `icmp pred a, b` of two thread or threadgroup pointers: two pointers into one arena, or
-/// into one typed object, compare their offsets, which are exact within one object and order the
-/// objects of an arena by the plan's layout (MSL leaves their order unspecified). A pointer whose
-/// roots are objects only (no null, no `Dynamic`) is never null, so an unsigned compare with the
-/// null constant is a constant. `None` for pointers of other spaces (the buffer and constant
-/// families').
+/// Select `icmp pred a, b` of two thread, threadgroup or imageblock pointers: two pointers into one
+/// arena, or into one typed object, compare their offsets, which are exact within one object or
+/// cell and order those of an arena by the plan's layout (MSL leaves their order unspecified). A
+/// pointer whose roots are objects only (no null, no `Dynamic`) is never null, so an unsigned
+/// compare with the null constant is a constant; so is a compare of two pointers that are null in
+/// every run. `None` for pointers of other spaces (the buffer and constant families').
 fn compare(
     cx: &mut SelectCx<'_>,
     pred: IntPredicate,
@@ -2018,7 +2045,10 @@ fn compare(
     let space = cx
         .value_ty(a)
         .and_then(|t| cx.entry.module.types().ptr_space(t));
-    if !matches!(space, Some(AddrSpace::Thread | AddrSpace::Threadgroup)) {
+    if !matches!(
+        space,
+        Some(AddrSpace::Thread | AddrSpace::Threadgroup | AddrSpace::ThreadgroupImageblock)
+    ) {
         return Ok(None);
     }
     let null = |cx: &SelectCx<'_>, v: Value| match v {
@@ -2028,24 +2058,49 @@ fn compare(
         ),
         _ => false,
     };
-    let (ptr, against_null) = match (null(cx, a), null(cx, b)) {
-        (false, true) => (a, Some(pred)),
-        (true, false) => (b, Some(swapped(pred))),
-        (true, true) => return Err(refuse(AccessCause::PointerCompare)),
-        (false, false) => (a, None),
-    };
-    let home = home_of(cx, ptr).ok_or_else(|| refuse(AccessCause::PointerCompare))?;
     // In an arena that keeps its first word for null, a pointer that may be null is null at
     // offset 0, below every object's address, as Metal's null is below every object's: its
     // offset compares as its address does.
-    let null_at_zero = matches!(home, Home::Arena(arena) if arena_null(cx, arena));
+    let null_at_zero = |cx: &SelectCx<'_>, v: Value| match home_of(cx, v) {
+        Some(Home::Arena(arena)) => arena_null(cx, arena),
+        _ => false,
+    };
     // A pointer that may be any arena offset, or that may be null where null has no offset.
     let nullable = |cx: &SelectCx<'_>, v: Value| {
         cx.memory.roots_of(v).is_none_or(|r| {
             r.iter()
-                .any(|r| *r == Root::Dynamic || (*r == Root::Null && !null_at_zero))
+                .any(|r| *r == Root::Dynamic || (*r == Root::Null && !null_at_zero(cx, v)))
         })
     };
+    // Null in every run, in an arena where null has no offset: every pointer that can reach `v` is
+    // null (a store through an unknown pointer, or by a call, makes the pointer read `Dynamic`),
+    // moved by nothing. An undefined constant is not, nor is one read from a pool, whose bytes may
+    // be data's.
+    let none = |cx: &SelectCx<'_>, v: Value| {
+        let read = !matches!(v, Value::Const(_)) && cx.memory.cells.pooled.is_empty();
+        let unmoved = cx.memory.offset(v).and_then(|at| at.exact()) == Some(0);
+        let alone = cx.memory.roots_of(v) == Some(&[Root::Null]);
+        null(cx, v) || !null_at_zero(cx, v) && read && unmoved && alone
+    };
+    let (ptr, against_null) = match (none(cx, a), none(cx, b)) {
+        (false, true) => (a, Some(pred)),
+        (true, false) => (b, Some(swapped(pred))),
+        (true, true) => {
+            let v = if null(cx, a) { b } else { a };
+            let home = home_of(cx, v).ok_or_else(|| refuse(AccessCause::PointerCompare))?;
+            let result = matches!(
+                pred,
+                IntPredicate::Eq
+                    | IntPredicate::Ule
+                    | IntPredicate::Uge
+                    | IntPredicate::Sle
+                    | IntPredicate::Sge
+            );
+            return Ok(Some(LocalStrategy::NullCompare { home, result }));
+        }
+        (false, false) => (a, None),
+    };
+    let home = home_of(cx, ptr).ok_or_else(|| refuse(AccessCause::PointerCompare))?;
     let Some(against_null) = against_null else {
         if home_of(cx, b) != Some(home) || nullable(cx, a) || nullable(cx, b) {
             return Err(refuse(AccessCause::PointerCompare));
@@ -2408,7 +2463,7 @@ fn flat_extent(
     match &a.flat_index {
         Some(fi) => extent::leaf(cx, mb, a.ptr, fi),
         None => match extent::pointer(cx, mb, a.ptr)? {
-            Some(e) => e.div(mb, u64::from(stride)),
+            Some(e) => mb.div(e, u64::from(stride)),
             None => Ok(None),
         },
     }

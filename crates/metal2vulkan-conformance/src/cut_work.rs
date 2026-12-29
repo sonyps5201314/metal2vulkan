@@ -6,8 +6,11 @@
 //! `pass_kept_whole` lets it be: once ahead of each draw, behind the last state call before it, and
 //! once ahead of every step of the pass and of its end. The command buffer that held the pass so
 //! far is committed at once, but where the host writes what the draws read behind the encoded pass
-//! and ahead of the commit. The answers are compared with the same recordings, and with the same
-//! ledger of known gaps, as the whole passes'.
+//! and ahead of the commit. Where the pieces wait so, no pass is cut between an execution or a copy of
+//! indirect commands and a later change of them on the GPU: the runtime refuses the change while a
+//! command buffer not committed yet executes or copies them, as it does of any program's. The answers
+//! are compared with the same recordings, and with the same ledger of known gaps, as the whole
+//! passes'.
 //!
 //! In the same way a program's command buffer of several encoders is what its encoders are, each in
 //! a command buffer of its own, committed one behind the other, however many of them one
@@ -21,7 +24,8 @@
 //! are: what it asks is which of its own command buffers did what.
 //!
 //! The cases are spread over [`PARTS`] tests a way, each with a device of its own. A test names, on
-//! its output, each case it cut with how often, and each it kept whole with why.
+//! its output, each case it cut with how often, and each it kept whole with why. Where [`CASES`]
+//! names cases, these tests, `moved_blocks`' and `second_process`' replay those alone.
 
 use crate::case::{Answer, Case, Failure};
 use crate::device::Venues;
@@ -29,10 +33,11 @@ use crate::known_gaps::{self, Expectation, KnownGap};
 use crate::render::RenderStep;
 use crate::replay::{replay, Replayed};
 use crate::rt_side::{waited_for, RtDevice, RtSide, WAIT};
+use metal2vulkan_devtools::waits::{brought, process_cpu, HANGS};
 use metal2vulkan_runtime as rt;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 pub(crate) const VENUE: Venues = if cfg!(m2v_gpu) {
     Venues::Gpu
@@ -85,6 +90,9 @@ struct Made {
     behind: Option<usize>,
     /// Whether the next wait for the case's own commit.
     waits: bool,
+    /// Whether a cut here would part an execution or a copy of indirect commands from a later change
+    /// of them on the GPU.
+    parts_a_change: bool,
 }
 
 impl Made {
@@ -98,6 +106,11 @@ impl Made {
     /// the command buffers it makes itself.
     fn passes_by(&self) -> Option<&'static str> {
         const OFTEN: &str = "the case is cut often enough";
+        if self.waits && self.parts_a_change {
+            return Some(
+                "the GPU changes commands that a piece not committed yet would execute or copy",
+            );
+        }
         let places = self.cuts + self.kept.get(OFTEN).copied().unwrap_or(0);
         let completes = self.behind.unwrap_or(self.committed).min(self.committed);
         if self.cuts >= ENOUGH && !places.is_multiple_of(16) {
@@ -161,6 +174,7 @@ impl Cuts {
                 committed: 0,
                 behind: None,
                 waits: false,
+                parts_a_change: false,
             }),
         }
     }
@@ -234,10 +248,26 @@ impl Cuts {
         self.made().goes_on_in(next, command_buffer)
     }
 
+    /// How many pieces there are.
+    pub(crate) fn pieces_so_far(&self) -> usize {
+        self.made().pieces.len()
+    }
+
+    /// The pieces from the place `first` on, in their order.
+    pub(crate) fn pieces_from(&self, first: usize) -> Vec<rt::CommandBuffer> {
+        self.made().pieces[first..].to_vec()
+    }
+
     /// The pieces of the cuts from here on wait for the case's own commit ([`go`](Self::go)) where
     /// the case has them wait, or the way has all of them.
     pub(crate) fn wait(&self, wait: bool) {
         self.made().waits = wait || self.ahead.pieces_wait();
+    }
+
+    /// Whether a cut from here on, until this is called again, parts an execution or a copy of indirect
+    /// commands from a later change of them on the GPU.
+    pub(crate) fn parts_a_change(&self, parts: bool) {
+        self.made().parts_a_change = parts;
     }
 
     /// Ahead of the case's own commit: commits the pieces that waited for it. Those of the cuts from
@@ -305,6 +335,8 @@ fn draws(step: &RenderStep) -> bool {
             | RenderStep::DrawIndexedPatchesIndirect { .. }
             | RenderStep::DrawMeshThreadgroups { .. }
             | RenderStep::DrawObjectThreadgroups { .. }
+            | RenderStep::DrawObjectThreads { .. }
+            | RenderStep::DrawObjectThreadgroupsIndirect { .. }
             | RenderStep::ExecuteCommands { .. }
             | RenderStep::ExecuteCommandsOfRange { .. }
     )
@@ -313,8 +345,24 @@ fn draws(step: &RenderStep) -> bool {
 /// How many tests a way the cases are spread over.
 pub(crate) const PARTS: usize = 8;
 
-/// Every [`PARTS`]th case from the place `part` on, with its place of all, but for each that `ledger`
-/// keeps off `device`, whose driver ends the process in it ([`known_gaps::ending`]).
+/// Names, comma-separated, the cases these tests replay alone: new ones, ahead of a run of them all.
+const CASES: &str = "M2V_CONFORMANCE_CASES";
+
+/// The cases that [`CASES`] names; `None` where all are replayed.
+pub(crate) fn named() -> Option<Vec<String>> {
+    let named = std::env::var(CASES).ok()?;
+    let named = Vec::from_iter(named.split(',').map(str::to_owned));
+    let all = crate::cases::all();
+    for name in &named {
+        let known = all.iter().any(|case| case.name() == name);
+        assert!(known, "{CASES} names no case: {name:?}");
+    }
+    Some(named)
+}
+
+/// Every [`PARTS`]th case from the place `part` on, with its place of all, of those that [`CASES`]
+/// names where it does, but for each that `ledger` keeps off `device`, whose driver ends the process
+/// in it ([`known_gaps::ending`]).
 pub(crate) fn cases_of<'a>(
     part: usize,
     ledger: &'a [KnownGap],
@@ -327,11 +375,21 @@ pub(crate) fn cases_of<'a>(
         }
         row.is_some()
     };
+    let named = named();
+    let asked = move |case: &dyn Case| {
+        named.as_ref().is_none_or(|named| {
+            let asked = named.iter().any(|name| name == case.name());
+            if asked {
+                println!("{CASES} names {}", case.name());
+            }
+            asked
+        })
+    };
     let cases = crate::cases::all().into_iter().enumerate();
     cases
         .skip(part)
         .step_by(PARTS)
-        .filter(move |(_, case)| !kept_off(case.as_ref()))
+        .filter(move |(_, case)| asked(case.as_ref()) && !kept_off(case.as_ref()))
 }
 
 /// What the replay of one case came to.
@@ -346,15 +404,38 @@ struct Outcome {
 enum Told {
     /// The case at this place of all begins.
     Begins(usize, &'static str),
+    /// A command buffer the case waited for came to its end.
+    GoesOn,
     Ended(Outcome),
 }
 
-/// The longest a case may take: where one takes longer, the rest go on without it.
-const HANGS: Duration = Duration::from_secs(150);
+/// What the thread that replays a part tells next, unless it hangs. The longest a case may take from
+/// its begin, or from the end of one of its command buffers, to the next, on a host that has the
+/// processors for it, is [`HANGS`] ([`brought`]): one that takes longer hangs, and the rest go on
+/// without it. A bound of a whole case would be the host's: a busy one holds up a case of many command
+/// buffers for minutes.
+fn told_next(told: &mpsc::Receiver<Told>) -> Result<Told, mpsc::RecvTimeoutError> {
+    brought(told, (HANGS, HANGS), process_cpu)
+}
+
+thread_local! {
+    /// Where this thread, which replays a part, tells of it.
+    static TELLS: RefCell<Option<mpsc::Sender<Told>>> = const { RefCell::new(None) };
+}
+
+/// A command buffer that this thread waited for came to its end ([`waited_for`]).
+pub(crate) fn goes_on() {
+    TELLS.with_borrow(|tell| {
+        if let Some(tell) = tell {
+            let _ = tell.send(Told::GoesOn);
+        }
+    });
+}
 
 /// Replays every [`PARTS`]th case of the part `part` from place `from` on, cut `ahead` of what that
 /// names, on a device of its own.
 fn replays(ahead: Ahead, part: usize, from: usize, tell: &mpsc::Sender<Told>) {
+    TELLS.set(Some(tell.clone()));
     let device = RtDevice::open(VENUE).unwrap_or_else(|why| panic!("{why}"));
     let ledger = known_gaps::ledger().unwrap_or_else(|why| panic!("{why}"));
     for (at, case) in cases_of(part, &ledger, &device).filter(|(at, _)| *at >= from) {
@@ -407,8 +488,9 @@ fn replayed_cut(ahead: Ahead, part: usize) {
         let replaying = std::thread::spawn(move || replays(ahead, part, first, &tell));
         let mut now = None;
         loop {
-            match told.recv_timeout(HANGS) {
+            match told_next(&told) {
                 Ok(Told::Begins(at, name)) => now = Some((at, name)),
+                Ok(Told::GoesOn) => {}
                 Ok(Told::Ended(one)) => {
                     all.cuts += one.cuts;
                     all.elsewhere += one.elsewhere;
@@ -437,6 +519,9 @@ fn replayed_cut(ahead: Ahead, part: usize) {
     } = all;
     println!("{cuts} cuts in all, {elsewhere} lists elsewhere");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    if named().is_some() {
+        return;
+    }
     assert_ne!(cuts, 0, "nothing was cut");
     assert_eq!(
         elsewhere > 0,
@@ -525,3 +610,108 @@ parts!(
     part_6 = 6,
     part_7 = 7
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::case::{Abort, PassOutcome, Side as _};
+    use crate::indirect_commands::{ComputeCommandStep, EncodedCommand, IcbDescriptor};
+    use crate::render::{CommitsAt, PassColor, Queued, RenderPass, RenderWork, TargetSpec};
+    use crate::scene::{on_side, Bench};
+    use crate::transcript::Sites;
+    use metal2vulkan::metal::{IndirectCommandType, PixelFormat};
+
+    /// A list of two executions around a pass that draws. Behind them it encodes what they run: a
+    /// dispatch of `size` threads a threadgroup and one of one more, past what any device takes,
+    /// which the commit finds.
+    fn refusing(b: &mut Bench<'_>, size: u32) -> Result<Vec<RenderWork>, Abort> {
+        let pipeline = b.kernel_for_commands("icb_replay_template", "icb_replay_template")?;
+        let of = |command_types| IcbDescriptor {
+            command_types,
+            ..IcbDescriptor::new()
+        };
+        let dispatches = of(IndirectCommandType::CONCURRENT_DISPATCH_THREADS);
+        let none = || EncodedCommand::Compute(Vec::new());
+        let commands = b.commands(&dispatches, &[none(), none()])?;
+        let draws = of(IndirectCommandType::DRAW);
+        let undrawn = b.commands(&draws, &[EncodedCommand::Render(Vec::new())])?;
+        let screen = b.target(&TargetSpec::read(PixelFormat::RGBA8Unorm, [4, 4]))?;
+        let executed = |first| RenderWork::ComputeCommands {
+            commands,
+            first,
+            count: 1,
+            used: Vec::new(),
+        };
+        let color = PassColor::cleared(screen, [0.0; 4]);
+        let drawn = RenderStep::ExecuteCommands {
+            commands: undrawn,
+            first: 0,
+            count: 1,
+        };
+        let pass = RenderPass::clearing(vec![color]).drawing(vec![drawn]);
+        let mut work = vec![executed(0), RenderWork::Pass(pass), executed(1)];
+        work.extend([(0, size), (1, size + 1)].map(|(at, size)| {
+            let steps = vec![
+                ComputeCommandStep::Pipeline(pipeline),
+                ComputeCommandStep::DispatchThreads {
+                    threads: [size, 1, 1],
+                    per_group: [size, 1, 1],
+                },
+            ];
+            RenderWork::EncodeCommand {
+                commands,
+                at,
+                command: EncodedCommand::Compute(steps),
+            }
+        }));
+        Ok(work)
+    }
+
+    /// The bug class: an execution refused as its command buffer commits was asked of the last of
+    /// the command buffers a list was cut into alone, so that a cut replay read the words nothing
+    /// wrote where the whole one read the refusal. Whatever the cut, each list answers its own
+    /// refusals, in the order of its work.
+    #[test]
+    fn a_cut_list_answers_the_executions_its_pieces_refused() {
+        let device = RtDevice::open(VENUE).unwrap();
+        let answered = |ahead: Option<Ahead>, commits: CommitsAt| {
+            let mut side = RtSide::new(&device);
+            side.cuts = ahead.map(Cuts::new);
+            let mut queued = Vec::new();
+            let mut sites = Sites::default();
+            on_side(&mut side, &mut sites, |b| {
+                b.row("made", |b| {
+                    for size in [1 << 20, 1 << 21] {
+                        let work = refusing(b, size)?;
+                        queued.push(Queued { other: false, work });
+                    }
+                    Ok(())
+                });
+            });
+            assert_eq!(queued.len(), 2, "{sites:?}");
+            let outcomes = side.render_on_queues(&queued, commits).unwrap();
+            let refused = |of: PassOutcome| Vec::from_iter(of.refused.into_iter().flatten());
+            let cuts = side.cuts.map_or(0, |cuts| cuts.pieces_so_far());
+            assert_eq!(cuts > 0, ahead.is_some(), "{ahead:?}: {cuts} cuts");
+            Vec::from_iter(outcomes.into_iter().map(refused))
+        };
+        for commits in [CommitsAt::AsEncoded, CommitsAt::AfterTheLast] {
+            let whole = answered(None, commits);
+            let counts = Vec::from_iter(whole.iter().map(Vec::len));
+            assert_eq!(counts, [2, 2], "{whole:?}");
+            for ahead in [
+                Ahead::Draws,
+                Ahead::EveryStep,
+                Ahead::Encoders,
+                Ahead::Elsewhere,
+            ] {
+                assert_eq!(
+                    answered(Some(ahead), commits),
+                    whole,
+                    "{ahead:?}, {commits:?}"
+                );
+            }
+        }
+    }
+}

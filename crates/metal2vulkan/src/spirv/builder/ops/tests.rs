@@ -11,7 +11,7 @@ use crate::spirv::ir::{
     ExecMode, ExecModel, GlslOp, GroupArith, ImageOperandKind as K, ImageOperands, ImageQuery,
     ImageType, ImageUsage, Inst, IoDir, LayoutRule, MemAccess, MemoryOrder, ModelNeed,
     QuadDirection, Scope, Semantics, ShuffleOp, StorageClass, StructLayout, TexelMemory, Type,
-    UnOp,
+    UnOp, ValueOrigin,
 };
 
 use crate::spv::{ImageFormat, Op};
@@ -177,6 +177,45 @@ fn integer_and_float_arithmetic_derive_the_first_operand_type() {
             f.binary(BinOp::BitwiseAnd, bo, bo),
             op_err(Op::BitwiseAnd, OperandRule::Category(0))
         );
+    });
+}
+
+/// A widened word is known by its instruction, wherever that stands in its block and among
+/// instructions without results; no other 64-bit value is one, a widened 16-bit integer included.
+#[test]
+fn a_widened_word_is_known_by_its_extension() {
+    in_fn(|f, t| {
+        let place = Type::Pointer {
+            class: StorageClass::Function,
+            pointee: t.u32_,
+        };
+        let place = mty(f, place);
+        let place = p(f, place);
+        let (half, pair) = (p(f, t.u16_), p(f, t.uvec2));
+        let longs = f.module().vec_of(t.u64_, 2).expect("ulong2");
+        let mut made = Vec::new();
+        for k in 0..40u64 {
+            let word = cval(f, t.u32_, k);
+            for _ in 0..k % 5 {
+                f.store(place, word, MemAccess::default()).expect("store");
+            }
+            let word = p(f, t.u32_);
+            let (op, a, to) = match k % 4 {
+                0 => (ConvOp::UConvert, word, t.u64_),
+                1 => (ConvOp::SConvert, word, t.u64_),
+                2 => (ConvOp::UConvert, pair, longs),
+                _ => (ConvOp::UConvert, half, t.u64_),
+            };
+            let wide = f.convert(op, a, to).expect("widened");
+            let want = (a != half).then_some((a, op == ConvOp::SConvert));
+            made.push((wide, want));
+            made.push((f.binary(BinOp::IAdd, wide, wide).expect("sum"), None));
+        }
+        made.push((p(f, t.u64_), None));
+        made.push((cval(f, t.u64_, 7), None));
+        for (v, want) in made {
+            assert_eq!(f.widened_word(v), Ok(want), "{v:?}");
+        }
     });
 }
 
@@ -2425,6 +2464,154 @@ mod folding {
                     })
                     .collect();
                 assert_eq!(got, expected, "{op:?} over {lanes} lanes, pairs {pairs:x?}");
+            }
+        }
+    }
+
+    /// The extended product of two 64-bit constants is two constants, the exact product's low and high
+    /// words, a scalar's and each lane's of a vector: nothing of it is left for the device to compute.
+    #[test]
+    fn a_product_of_64_bit_constants_is_two_constants() {
+        let pairs = [
+            (u64::MAX, u64::MAX),
+            (i64::MIN as u64, 7),
+            (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210),
+            (u64::MAX, 1),
+        ];
+        for signed in [false, true] {
+            let op = match signed {
+                true => BinOp::SMulExtended,
+                false => BinOp::UMulExtended,
+            };
+            for lanes in [1u8, 2] {
+                let m = kernel(&|fb, _, _| {
+                    let elem = fb.module().ty(Type::Int { width: 64, signed });
+                    let elem = elem.expect("int");
+                    let constant = |fb: &mut FunctionBuilder<'_>, bits: [u64; 2]| {
+                        let of = bits.map(|b| {
+                            let bits = ConstBits(b);
+                            let c = Constant::Scalar { ty: elem, bits };
+                            fb.module().constant(c).expect("scalar")
+                        });
+                        let c = match lanes {
+                            1 => of[0],
+                            _ => {
+                                let ty = fb.module().ty(Type::Vector { elem, len: 2 });
+                                let (ty, parts) = (ty.expect("vector"), of.into());
+                                let c = Constant::Composite { ty, parts };
+                                fb.module().constant(c).expect("vector")
+                            }
+                        };
+                        fb.module().const_value(c).expect("value")
+                    };
+                    let mut words = Vec::new();
+                    for two in pairs.chunks(2) {
+                        let a = constant(fb, [two[0].0, two[1].0]);
+                        let b = constant(fb, [two[0].1, two[1].1]);
+                        let r = fb.binary(op, a, b).expect("product");
+                        for lane in 0..u32::from(lanes) {
+                            for half in 0..2 {
+                                let w = fb.composite_extract(r, &[half]).expect("half");
+                                let w = match lanes {
+                                    1 => w,
+                                    _ => fb.composite_extract(w, &[lane]).expect("lane"),
+                                };
+                                let u64_ = uint(fb, 64);
+                                let w = match signed {
+                                    true => fb.convert(ConvOp::Bitcast, w, u64_).expect("bits"),
+                                    false => w,
+                                };
+                                let u32_ = uint(fb, 32);
+                                words.push(fb.convert(ConvOp::UConvert, w, u32_).expect("low"));
+                                let k = kw(fb, 64, 32);
+                                let w = fb.binary(BinOp::ShiftRightLogical, w, k).expect("shift");
+                                words.push(fb.convert(ConvOp::UConvert, w, u32_).expect("high"));
+                            }
+                        }
+                    }
+                    words
+                });
+                let computed = |i: &Inst| {
+                    let product = [BinOp::UMulExtended, BinOp::SMulExtended];
+                    matches!(i, Inst::Binary { op, .. } if product.contains(op))
+                };
+                let left = m.blocks.iter().flat_map(|b| &b.insts);
+                assert!(!left.into_iter().any(|n| computed(&n.inst)), "{op:?}");
+                let want: Vec<u32> = (pairs.iter().enumerate())
+                    .filter(|(k, _)| lanes == 2 || k % 2 == 0)
+                    .flat_map(|(_, &(x, y))| {
+                        let p = match signed {
+                            true => (i128::from(x as i64) * i128::from(y as i64)) as u128,
+                            false => u128::from(x) * u128::from(y),
+                        };
+                        [0, 32, 64, 96].map(|at| (p >> at) as u32)
+                    })
+                    .collect();
+                let got = run_kernel(&m, 1, want.len() as u32, &[0]);
+                assert_eq!(got, want, "{op:?} over {lanes} lanes");
+            }
+        }
+    }
+
+    /// A lane of two 64-bit constants is two constants beside a computed lane too, whether the vector was
+    /// constructed of both or the computed one inserted into a constant.
+    #[test]
+    fn a_product_of_64_bit_constants_beside_a_computed_lane_is_two_constants() {
+        let x = 0x9000_0005_u32;
+        for op in [BinOp::UMulExtended, BinOp::SMulExtended] {
+            for constructed in [false, true] {
+                let m = kernel(&|fb, inp, _| {
+                    let first = k(fb, 0);
+                    let p = word(fb, inp, first);
+                    let v = fb.load(p, MemAccess::default()).expect("load");
+                    let elem = uint(fb, 64);
+                    let v = fb.convert(ConvOp::UConvert, v, elem).expect("wide");
+                    let ty = fb.module().ty(Type::Vector { elem, len: 2 });
+                    let ty = ty.expect("vector");
+                    let most = kw(fb, 64, u64::MAX);
+                    let both = if constructed {
+                        fb.composite_construct(ty, &[most, v])
+                    } else {
+                        let bits = ConstBits(u64::MAX);
+                        let c = fb.module().constant(Constant::Scalar { ty: elem, bits });
+                        let parts = [c.expect("scalar"); 2].into();
+                        let c = fb.module().constant(Constant::Composite { ty, parts });
+                        let c = fb.module().const_value(c.expect("vector"));
+                        fb.composite_insert(v, c.expect("value"), &[1])
+                    };
+                    let both = both.expect("lanes");
+                    let r = fb.binary(op, both, both).expect("product");
+                    let u32_ = uint(fb, 32);
+                    let mut words = Vec::new();
+                    for (lane, half) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        let w = fb.composite_extract(r, &[half, lane]).expect("word");
+                        words.push(fb.convert(ConvOp::UConvert, w, u32_).expect("low"));
+                        let k = kw(fb, 64, 32);
+                        let w = fb.binary(BinOp::ShiftRightLogical, w, k).expect("shift");
+                        words.push(fb.convert(ConvOp::UConvert, w, u32_).expect("high"));
+                    }
+                    words
+                });
+                let constant = |i: &Inst| match i {
+                    Inst::CompositeInsert { object, .. } => {
+                        let origin = m.value(*object).expect("a value").origin;
+                        matches!(origin, ValueOrigin::Const(_))
+                    }
+                    _ => false,
+                };
+                let nodes = m.blocks.iter().flat_map(|b| &b.insts);
+                let lanes = nodes.filter(|n| constant(&n.inst)).count();
+                assert_eq!(lanes, 2, "{op:?} {constructed}");
+                let most = match op {
+                    BinOp::SMulExtended => 1,
+                    _ => u128::from(u64::MAX) * u128::from(u64::MAX),
+                };
+                let want: Vec<u32> = [most, u128::from(x) * u128::from(x)]
+                    .iter()
+                    .flat_map(|p| [0, 32, 64, 96].map(|at| (p >> at) as u32))
+                    .collect();
+                let got = run_kernel(&m, 1, 8, &[x]);
+                assert_eq!(got, want, "{op:?} {constructed}");
             }
         }
     }

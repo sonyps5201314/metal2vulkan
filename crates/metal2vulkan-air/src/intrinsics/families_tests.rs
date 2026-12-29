@@ -3773,6 +3773,8 @@ air.set_vertex_data_mesh.f32 void (p7, i32, i32, f32)
 air.set_vertex_data_mesh.i32 void (p7, i32, i32, i32)
 air.set_vertex_data_mesh.v2f16 void (p7, i32, i32, v2f16)
 air.set_vertex_data_mesh.v3f32 void (p7, i32, i32, v3f32)
+air.set_vertex_data_mesh.i1 void (p7, i32, i32, i1)
+air.set_vertex_data_mesh.v3i1 void (p7, i32, i32, v3i1)
 air.set_index_mesh void (p7, i32, i8)
 air.set_indices_mesh.v2i8 void (p7, i32, v2i8)
 air.set_indices_mesh.v4i8 void (p7, i32, v4i8)
@@ -3780,6 +3782,7 @@ air.set_primitive_data_mesh.f32 void (p7, i32, i32, f32)
 air.set_primitive_data_mesh.i32 void (p7, i32, i32, i32)
 air.set_primitive_data_mesh.v2f32 void (p7, i32, i32, v2f32)
 air.set_primitive_data_mesh.v4f32 void (p7, i32, i32, v4f32)
+air.set_primitive_data_mesh.v2i1 void (p7, i32, i32, v2i1)
 air.set_primitive_culled_mesh void (p7, i32, i1)
 air.set_primitive_id_mesh void (p7, i32, i32)
 air.set_render_target_array_index_mesh.i32 void (p7, i32, i32)
@@ -4042,10 +4045,23 @@ fn block_reads_decode_for_the_shapes_metal_has() {
         "depth_2d_array.f32",
         "depth_cube.f32",
         "depth_cube_array.f32",
+        "texture_1d.u.v4i64",
+        "texture_1d_array.u.v4i64",
+        "texture_buffer_1d.u.v4i64",
+        "texture_2d.u.v4i64",
+        "texture_2d_array.u.v4i64",
+        "texture_cube.u.v4i64",
+        "texture_cube_array.u.v4i64",
     ] {
         assert!(decodes(name), "{name}");
     }
-    for name in ["texture_3d.v4f32", "texture_2d_ms.v4f32", "depth_2d_ms.f32"] {
+    for name in [
+        "texture_3d.v4f32",
+        "texture_2d_ms.v4f32",
+        "depth_2d_ms.f32",
+        "texture_2d.s.v4i64",
+        "texture_2d_ms.u.v4i64",
+    ] {
         assert!(!decodes(name), "{name}");
     }
 }

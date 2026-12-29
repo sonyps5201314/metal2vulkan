@@ -302,7 +302,7 @@ jobs:
           cargo nextest list -p metal2vulkan-conformance --all-features --message-format json > "$out/plain-3.json"
           cargo build -p metal2vulkan-conformance --bin conformance
           cp -f target/debug/conformance "$out/conformance"
-          for shim in no_feedback_loop_icd no_unified_layouts_icd no_linear_storage_icd; do
+          for shim in no_feedback_loop_icd no_unified_layouts_icd no_linear_storage_icd gtx_10_icd; do
             cargo build -p metal2vulkan-devtools --example "$shim"
             cp -f "target/debug/examples/lib$shim.so" "$out/lib$shim.so"
           done
@@ -330,6 +330,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
+          if [ -n "${M2V_CONFORMANCE_CASES+set}" ]; then echo "M2V_CONFORMANCE_CASES leaves cases out: this step runs them all"; exit 1; fi
           out=target/cpu-icd
           keep=$(python3 -c 'import sys; sys.path.insert(0, "scripts/matrix"); import results; print(results.KEEP)')
           scripts/lavapipe-image/lavapipe-image nextest "$out/cpu-icd.tar.zst" "$out/device-tests" --no-fail-fast --success-output final --failure-output final 2>&1 | awk "$keep" | tee "$out/kept"
@@ -338,21 +339,21 @@ jobs:
       # The runtime's device tests again, the build step's archive, with llvmpipe at 128-bit vectors
       # (LP_NATIVE_VECTOR_WIDTH=128): the width arm64 lavapipe runs at, where a fragment or compute
       # subgroup is 4 lanes. GALLIUM_OVERRIDE_CPU_CAPS=sse4.1 takes AVX away from llvmpipe, so 128
-      # bits is its default width too. It takes F16C away as well, so lavapipe offers no
-      # shaderFloat16 here and these tests run the forms a device without it takes; and Mesa 26.2.4
-      # then answers a NaN test of an unpacked half wrongly, or crashes on it, which is Mesa's fault
-      # and not theirs. Without the override, each shader compile stores the default (256) and
-      # then the asked width in one global variable with no lock (Mesa 26.2.4,
+      # bits is its default width too. It takes F16C away as well, so lavapipe offers no shaderFloat16
+      # here and these tests run the forms a device without it takes; and Mesa 26.2.4 then answers a NaN
+      # test of a value widened from half, which `pow` makes, wrongly, or crashes on it, which is
+      # Mesa's fault and not theirs. Without the override, each shader compile stores the default
+      # (256) and then the asked width in one global variable with no lock (Mesa 26.2.4,
       # lp_build_init_native_width), and a shader another thread builds at that moment can mix both:
-      # it reads wrong texels, or LLVM crashes on it. One test runs on its own without the override,
-      # with AVX: without AVX, LLVM crashes each time llvmpipe compiles for it, while it folds a
-      # constant address. The leg's Mesa shader caches are in a directory of its own in the
-      # workspace, which the step empties before it runs, one cache for each form: llvmpipe keys its
-      # disk cache without the vector width (Mesa 26.2.4), so a cache it shared with a 256-bit run
-      # would hand a 128-bit shader a 256-bit texture function, and the step does not lean on the
-      # Rust cache action's cleanup of target/ to start it empty. vulkaninfo's device name and
-      # subgroup sizes are printed first, and the step fails unless they show 128 bits and subgroups
-      # of 4.
+      # it reads wrong texels, or LLVM crashes on it. Two tests run on their own without the override,
+      # with AVX. Without it, LLVM crashes each time llvmpipe compiles for the first, while it folds a
+      # constant address; the second's kernel also holds a half `pow`, and so Mesa's fault above.
+      # The leg's Mesa shader caches are in a directory of its own in the workspace, which the step
+      # empties before it runs, one cache for each form: llvmpipe keys its disk cache without the
+      # vector width (Mesa 26.2.4), so a cache it shared with a 256-bit run would hand a 128-bit
+      # shader a 256-bit texture function, and the step does not lean on the Rust cache action's
+      # cleanup of target/ to start it empty. vulkaninfo's device name and subgroup sizes are printed
+      # first, and the step fails unless they show 128 bits and subgroups of 4.
       - name: Test the runtime on the CPU Vulkan ICD at 128-bit vectors (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -366,9 +367,11 @@ jobs:
           grep -q 'deviceName *= llvmpipe .*128 bits' "$out/vulkaninfo-128.txt"
           grep -Eq 'maxSubgroupSize *= 4$' "$out/vulkaninfo-128.txt"
           echo "$(wc -l < "$out/device-tests-runtime") runtime device tests at 128-bit vectors"
-          avx='test(=tests::extended_range::on_device::every_device_renders_extended_range_targets_as_metal_stores_them)'
+          avx='test(=tests::extended_range::on_device::every_device_renders_extended_range_targets_as_metal_stores_them)
+          test(=tests::powr_of_zero_and_below::on_device::every_device_answers_a_half_powr_of_zero_and_below_as_metal_does)'
           grep -vF "$avx" "$out/device-tests-runtime" > "$out/device-tests-128"
           grep -F "$avx" "$out/device-tests-runtime" > "$out/device-tests-128-avx"
+          test "$(wc -l < "$out/device-tests-128-avx")" = 2
           scripts/lavapipe-image/lavapipe-image nextest --write "$cache" --env LP_NATIVE_VECTOR_WIDTH=128 \
             --env GALLIUM_OVERRIDE_CPU_CAPS=sse4.1 --env MESA_SHADER_CACHE_DIR="$cache" "$out/cpu-icd.tar.zst" "$out/device-tests-128" --no-fail-fast
           scripts/lavapipe-image/lavapipe-image nextest --write "$cache" --env LP_NATIVE_VECTOR_WIDTH=128 \
@@ -440,6 +443,24 @@ jobs:
             VK_KHR_unified_image_layouts,VK_EXT_attachment_feedback_loop_layout \
             --env M2V_SHIM_HIDE=VK_EXT_attachment_feedback_loop_layout \
             target/cpu-icd/cpu-icd.tar.zst target/cpu-icd/device-tests-runtime --no-fail-fast
+
+      # The conformance replay on a device that answers as a GeForce GTX 10 card does under NVIDIA's
+      # drivers of the 528 and 536 branches: lavapipe through a driver shim
+      # (crates/metal2vulkan-devtools/examples/gtx_10_icd.rs) that lists no more extensions than such
+      # a card, less those the older drivers lack, and offers no 16-bit floats and the card's uniform
+      # buffer limits. So a half is computed at 32 bits, indirect commands are plain indirect draws
+      # over their records, an attachment read is an input attachment or a copy, and a blend that must
+      # read its target is refused, together, as no other run of ours takes them. The venue says
+      # `without 16-bit floats` last, which the ledger's rows of this run name.
+      - name: Replay the conformance suite as a GeForce GTX 10 card on the CPU Vulkan ICD (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          older=VK_EXT_attachment_feedback_loop_dynamic_state,VK_EXT_device_fault,VK_KHR_calibrated_timestamps
+          older=$older,VK_KHR_dynamic_rendering_local_read,VK_KHR_line_rasterization,VK_KHR_maintenance5
+          older=$older,VK_KHR_maintenance8,VK_KHR_vertex_attribute_divisor,VK_EXT_image_drm_format_modifier
+          scripts/lavapipe-image/shimmed replay target/cpu-icd/libgtx_10_icd.so \
+            "VK_KHR_unified_image_layouts,VK_EXT_shader_stencil_export,VK_EXT_mesh_shader,VK_EXT_device_generated_commands,$older" \
+            --env M2V_SHIM_HIDE="$older" target/cpu-icd/conformance
 
       # The converted two-plane YCbCr textures' tests of planes that take no store, on a device whose
       # linear tiling of the plane formats (R8, RG8, R16 and RG16 unorm) lacks the storage image and

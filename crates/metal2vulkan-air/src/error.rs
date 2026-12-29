@@ -693,7 +693,8 @@ pub enum Feature {
         /// What of the record is refused.
         form: InstructionForm,
     },
-    /// A type outside the typed model.
+    /// A type outside the typed model, or an operation on an integer of more than 64 bits that
+    /// canonicalization has no 32-bit words for (a division, a run-time shift).
     Type {
         /// The type block's record code.
         code: u32,
@@ -822,6 +823,17 @@ pub enum Feature {
     DualSourceBlending,
     /// Barycentric coordinates.
     Barycentrics,
+    /// A fragment input read at each of its triangle's vertices (Metal 4's `vertex_value<T>`,
+    /// `air.vertex_value`). Metal's feature set tables give "Access to pre-raster per-vertex
+    /// values" from the Apple10 family on; below it Metal defines no answer, and an M3 Max under
+    /// macOS 27.0.1, of the Apple9 family, compiles the function and reads other words. The
+    /// translation refuses it on every device (`Needs::NotImplemented`).
+    PerVertexValues,
+    /// An atomic of a `texturecube` or a `texturecube_array` (`air.atomic_<op>_texture_cube*`),
+    /// which Metal's feature set tables give from the Apple10 family on ("Atomics on cube map and
+    /// cube map array textures"). The translation refuses it on every device
+    /// (`Needs::NotImplemented`).
+    CubeAtomics,
     /// Stencil export.
     StencilExport,
     /// Per-sample shading.
@@ -895,10 +907,10 @@ pub enum Feature {
     /// render-target array index or follows tessellation, or any on a device without
     /// `shaderOutputViewportIndex`, `shaderDrawParameters` and `multiViewport`.
     RasterizationRateMap,
-    /// An indirect command encoded by a shader in a form not built (a pipeline state, a compute
-    /// command's copy or imageblock size, one encoded by a vertex or fragment function, a draw's
-    /// barrier, an object or mesh buffer, a buffer's own stride, or a draw of another primitive
-    /// type than triangles), or on a device without a feature it needs (the stage's stores,
+    /// An indirect command encoded by a shader in a form not built (a pipeline state, a
+    /// dispatch's imageblock size, one encoded by a vertex or fragment function, a draw's
+    /// barrier, an object or mesh buffer, a kernel buffer's own stride, or an indexed draw of a
+    /// strip), or on a device without a feature it needs (the stage's stores,
     /// `shaderDrawParameters`).
     GpuEncodedIndirectCommands,
 
@@ -1061,8 +1073,8 @@ pub enum Feature {
     /// of two storage classes.
     GenericPointer(GenericPointer),
     /// The coverage after the depth and stencil tests (`[[sample_mask, post_depth_coverage]]`).
-    /// Vulkan's one form reads `SampleMask` under `VK_EXT_post_depth_coverage`, which no runtime
-    /// enables; no form is built.
+    /// Vulkan's one form reads `SampleMask` under `VK_EXT_post_depth_coverage`, which a device
+    /// without it refuses.
     PostDepthCoverage,
 }
 

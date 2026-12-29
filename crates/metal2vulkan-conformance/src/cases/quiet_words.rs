@@ -33,13 +33,16 @@
 //!   counted so that the order a GPU numbers them in is not compared, and how many quadgroups a
 //!   whole threadgroup and a shorter last one have.
 //! - `ten-bit-codes-unpacked`: words of signed and unsigned ten-bit codes.
+//! - `words-unpacked-to-halves`: words of 8-, 16-, 10- and 5-bit normalized numbers, unpacked by each
+//!   function that answers `half`s.
 //! - `squared-lengths-and-curves`: squared lengths and distances, determinants, and the points and
 //!   both derivatives of the Bezier, B-spline, Hermite and Catmull-Rom curves, of whole numbers
 //!   whose answers are whole numbers of 64ths.
 //!
 //! # Why this family is safe
 //!
-//! One dispatch or one draw a row, of at most 16 threads or pixels. Each loop's count is in the
+//! One dispatch or one draw a row, of at most 16 threads or pixels, or 256 threads that each write
+//! words of their own. Each loop's count is in the
 //! source or is a word below 16, each access lies inside its buffer or texture, and no thread waits
 //! for another but at a barrier all of its threadgroup reach.
 
@@ -52,7 +55,9 @@ use crate::render::{
     RenderPass, RenderPipelineSpec, RenderStep, RenderWork, StageFunction, TargetSpec,
 };
 use crate::scene::{draw, Bench, Scene};
-use crate::shader_programs::{answer, f32s, given, u32s, Buffer, Row, ShaderPrograms, Word};
+use crate::shader_programs::{
+    answer, f32s, given, reconvergence_notice, u32s, Buffer, Row, ShaderPrograms, Word,
+};
 use crate::texture::{TextureRequest, Upload};
 use crate::transcript::Element::{self, F16, F32, I16, I32, U16, U32, U8};
 use metal2vulkan::metal::state::DepthStencilDescriptor;
@@ -66,13 +71,14 @@ type Program = (&'static str, fn() -> Vec<Row>);
 
 /// Every case of the family.
 pub fn all() -> Vec<Box<dyn Case>> {
-    let programs: [Program; 7] = [
+    let programs: [Program; 8] = [
         ("constants-gathered-before-a-run", gathered),
         ("fields-at-odd-places", placed),
         ("words-moved-and-held", moved),
         ("points-of-a-rate-map", mapped),
         ("places-in-a-quadgroup", quad_places),
         ("ten-bit-codes-unpacked", codes),
+        ("words-unpacked-to-halves", unpacked),
         ("squared-lengths-and-curves", lengths),
     ];
     let mut cases: Vec<Box<dyn Case>> = Vec::new();
@@ -80,7 +86,10 @@ pub fn all() -> Vec<Box<dyn Case>> {
         cases.push(Box::new(ShaderPrograms {
             name,
             rows,
-            allowances: Vec::new,
+            allowances: match name {
+                "places-in-a-quadgroup" => reconvergence_notice,
+                _ => Vec::new,
+            },
         }));
     }
     cases.push(Box::new(Scene::new("texels-of-lines-and-samples", texels)));
@@ -254,6 +263,20 @@ fn codes() -> Vec<Row> {
     ];
     let row = Row::new("codes", "shader_programs/ten_bit_codes", &["tb_codes"], 8);
     vec![row.buffers([given(0, codes), answer(1, 64, F32), answer(2, 32, F32)])]
+}
+
+fn unpacked() -> Vec<Row> {
+    // Every byte, in each place of a word: the ends, zero, the middle and all between.
+    let words = (0..256_u32).map(|byte| {
+        u32::from_le_bytes([byte, byte ^ 0xff, byte.wrapping_mul(7), byte ^ 0x80].map(|b| b as u8))
+    });
+    let row = Row::new(
+        "words",
+        "shader_programs/unpacked_halves",
+        &["uh_words"],
+        256,
+    );
+    vec![row.buffers([given(0, words), answer(1, 256 * 12, F16)])]
 }
 
 fn moved() -> Vec<Row> {

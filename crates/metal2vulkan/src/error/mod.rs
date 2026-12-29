@@ -644,9 +644,8 @@ impl fmt::Display for Cause {
 }
 
 /// The structure an argument buffer's texture or sampler handle met that the handle domain does
-/// not lower (`Feature::ArgumentBufferTextures`): how the handle is merged, defined or used, how the
-/// load that reads it finds its member, or a heap class the translator or the device does not
-/// declare. Each comes with [`Needs::NotImplemented`] but [`ArgumentBufferCause::HeapFeatures`],
+/// not lower (`Feature::ArgumentBufferTextures`): how the handle is merged, defined or used, or a
+/// heap class the translator or the device does not declare. Each comes with [`Needs::NotImplemented`] but [`ArgumentBufferCause::HeapFeatures`],
 /// which comes with [`Needs::AnyOf`] the capabilities the device lacks. Refusals that meet the same
 /// structure name the same cause, wherever the translator meets it.
 #[non_exhaustive]
@@ -660,13 +659,10 @@ pub enum ArgumentBufferCause {
     /// alias (`StorageImageChoice::through_alias`, `LoweringInputs::extended_range`), whose views
     /// its resource ID does not reach.
     StaticAndHeap,
-    /// The member a handle load reads, or one of the members a merge of members' addresses may
-    /// read, holds no handle of the kind its use takes: a sampler member used as a texture or the
-    /// reverse, a member that holds no handle, or a texture member and a sampler member.
-    MemberKind,
     /// Textures loaded from argument buffers and merged, or members a merge of members' addresses
-    /// may read, of two accesses: a sampled one and a written or read-write one; or textures
-    /// loaded from one place of a buffer argument that binds no argument buffer whose operations
+    /// may read, of two accesses, a sampled one and a written or read-write one, where the
+    /// operations on them state neither; or, for a consumer that holds storage images through
+    /// aliases (`LoweringInputs::alias_handles`), textures loaded from one place whose operations
     /// state both.
     MixedAccess,
     /// A texture loaded from an argument buffer and then made or merged by an instruction the
@@ -676,32 +672,9 @@ pub enum ArgumentBufferCause {
     /// A handle loaded from an argument buffer by a load the handle domain does not take: an
     /// atomic load.
     MemoryLoadForm,
-    /// The offsets a handle load may read name no one member: unknown, negative, outside every
-    /// member, across members that are no run of single handles of one kind and access, or a
-    /// dynamic index over no array that holds the member; or, in a buffer argument that binds no
-    /// argument buffer, an offset that is not a constant (no Metal record covers a handle read at
-    /// a run-time offset of such a buffer), negative or no multiple of 8, or more than 16 of them.
-    MemberOffset,
-    /// The pointer a handle is loaded through is no buffer pointer whose roots are entry
-    /// parameters' argument buffers: it has a root of another kind (a pointer loaded from memory
-    /// merged with an argument buffer's address).
-    PointerRoots,
-    /// The pointer a handle is loaded through points into what an argument-buffer member that is
-    /// no nested argument buffer, or a buffer argument that binds no argument buffer, points at (a
-    /// pointer loaded from memory); or a handle loaded from a buffer argument that binds no
-    /// argument buffer reaches an operation whose declaration states no access (an emitter before
-    /// AIR 2.0), so no access of its heap array is known.
-    NotArgumentBuffer,
-    /// The argument buffer a handle is loaded from has no layout (no `air.struct_type_info`).
-    NoLayout,
-    /// A nested argument buffer's address the translator does not trace back to its member's
-    /// load: displaced by dynamic indices of more than four strides or by anything but `getelementptr`s and
-    /// casts, read through a merge of argument buffers' members or a run of members, or nested
-    /// past the bound the translator follows.
-    NestedAddress,
-    /// A cube texture loaded from an argument buffer that is read, written or updated atomically
-    /// (by face), or held as a storage texture.
-    HeapCube,
+    /// A texture loaded from a place no metadata describes reaches an operation whose declaration
+    /// states no access (an emitter before AIR 2.0), so no access of its heap array is known.
+    UnstatedAccess,
     /// The device lacks what the heap array of a texture loaded from an argument buffer needs: a
     /// descriptor-indexing feature (a runtime array, partially bound, indexed non-uniformly,
     /// updated after bind) or a storage class's access without a format.
@@ -742,8 +715,8 @@ pub enum IdentityCause {
 /// [`Needs::NotImplemented`]): an aggregate past its size bounds, or, for an aggregate that holds
 /// a pointer, the instruction that supplies it or a member it has no model for. An aggregate that
 /// holds a pointer is never a SPIR-V value: the arith family follows its members through `insertvalue` and
-/// `extractvalue` chains, constants and member-wise `phi`s alone (a `phi` of such aggregates is
-/// one SPIR-V composite of its members), and refuses the instruction that makes one any other way,
+/// `extractvalue` chains and constants alone (a `phi` or `select` of such aggregates is made one of each
+/// member before it), and refuses the instruction that makes one any other way,
 /// or a member read out of one, wherever it meets it first. Refusals that meet the same supplier
 /// name the same cause, wherever the translator meets it.
 #[non_exhaustive]
@@ -751,13 +724,12 @@ pub enum IdentityCause {
 pub enum ArithCause {
     /// A struct, array or vector value (an insertion chain's, a `phi`'s, a `select`'s) nested
     /// more than 8 levels deep, or of more than 256 scalar leaves (each vector lane counted as
-    /// one): past the bounds of the one composite that holds it. A `phi` of aggregates that hold
-    /// a pointer is held so too.
+    /// one): past the bounds of the one composite that holds it.
     AggregateSize,
     /// A load of an aggregate that holds a pointer (`load { ptr addrspace(1), float }`), or a
     /// member read out of one.
     PointerAggregateLoad,
-    /// An aggregate that holds a pointer that an instruction other than a `select` or a load makes
+    /// An aggregate that holds a pointer that an instruction other than a `phi`, `select` or load makes
     /// (a `freeze`, a call's result), or a member read out of one; or a member of one the arith
     /// family has no model for: a pointer constant that is neither null or undefined nor a global's
     /// address or a place in one, a null pointer of no representation (a threadgroup or private
@@ -766,7 +738,8 @@ pub enum ArithCause {
     PointerAggregateOther,
     /// A member read out of a parameter that is an aggregate holding a pointer.
     PointerAggregateParameter,
-    /// A `select` of two aggregates that hold a pointer, or a member read out of one.
+    /// A `phi` or `select` of aggregates that hold a pointer, a member of which cannot be read alone, or
+    /// a member read out of one.
     PointerAggregateSelect,
 }
 
@@ -949,9 +922,6 @@ pub enum TessellationCause {
     /// vertex function that is not a post-tessellation one, in fixed-function input or by a fetch
     /// in the shader: only a post-tessellation function has a patch to step by.
     PatchStep,
-    /// A post-tessellation vertex function that uses SIMD-group semantics, a SIMD-group builtin or
-    /// operation of any kind, which the evaluation stage does not model.
-    SimdGroup,
     /// A function made for indirect command buffers whose patch states no control-point count
     /// (`[[patch(kind)]]`, a patch of the draw's count): no command's record holds the count.
     UncountedPatch,
@@ -1015,11 +985,10 @@ pub enum ImageblockCause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FormatCause {
-    /// A fragment function reads (`[[color(n)]]`) an attachment held raw
-    /// (`metal::format::ExtendedRange`: a padded, bfloat or `_sRGB` extended-range form): the
-    /// image holds the raw texels an earlier draw stored, which the read's element does not
-    /// decode, where Metal's tile holds that draw's `half` through the pass (measured for the
-    /// padded forms; unmeasured for the bfloat forms and the `_sRGB` twins).
+    /// A fragment function reads (`[[color(n)]]`) a bfloat attachment or an
+    /// `RGB10A8_2P_XR10_sRGB` one, held raw (`metal::format::ExtendedRange`): the image holds the raw
+    /// texels an earlier draw stored, which the read does not decode, where Metal's tile holds that
+    /// draw's `half` through the pass (unmeasured).
     ExtendedRangeRead,
     /// Alpha to coverage over such an attachment 0: the function writes raw texels or codes there,
     /// whose alpha the device's coverage cannot read, and Metal's coverage there is unmeasured.
@@ -1084,6 +1053,12 @@ pub enum FormatCause {
     /// A blend of a 32-bit float attachment without native blending that the fragment function
     /// does not compute: a factor of the blend colour or of a second output.
     FloatBlend,
+    /// The RGBX blend factors cannot preserve both source alpha and the copy of green in X.
+    XChannelBlend,
+    /// Alpha to coverage over attachment 0 rendered into through an RGBX format
+    /// (`metal::format::x_channel_renders`): its fourth output channel holds green, where coverage
+    /// reads alpha.
+    XChannelCoverage,
 }
 
 /// The structure a kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`)

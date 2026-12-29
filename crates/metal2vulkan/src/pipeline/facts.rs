@@ -3,7 +3,7 @@
 //! specialization constant, a descriptor, a built-in, a pulled attribute) is no fact beside it.
 
 use crate::metal::PrimitiveType;
-use crate::pipeline::sym::SlotRef;
+use crate::pipeline::sym::{SlotRef, Stage};
 
 /// A need of a pipeline that none of its push fields, specialization constants, descriptors and
 /// built-ins states.
@@ -129,9 +129,10 @@ pub enum RuntimeFact {
     /// them in its own slots' memory or ordered after the last one that used it. A dispatch whose
     /// counts the GPU holds alone is one of `D` by 1 by 1 workgroups, `D` as many as the runtime
     /// keeps slots for and at most 65,535, that pushes the counts' address
-    /// (`PushField::GroupCountsAddress`): the kernel's workgroup `w` runs threadgroups `w`,
-    /// `w + D`, `w + 2D` and on of those counts, up to 2^32 - 2^16 of them, each as Metal starts
-    /// it. The kernel's own bytes decide it, never a device fact.
+    /// (`PushField::GroupCountsAddress`) on a pipeline whose `SpecKey::CountedGroups` is true:
+    /// the kernel's workgroup `w` runs threadgroups `w`, `w + D`, `w + 2D` and on of those
+    /// counts, up to 2^32 - 2^16 of them, each as Metal starts it. The kernel's own bytes decide
+    /// it, never a device fact.
     PrivateArena { slot_bytes: u32 },
     /// The fragment function writes `[[stencil]]` on a profile without
     /// `VK_EXT_shader_stencil_export` (`FragmentCaps::stencil_export`): it stores no stencil
@@ -162,6 +163,23 @@ pub enum RuntimeFact {
     /// states of the commands of buffers made without `inheritPipelineState` beside their records
     /// keeps the destination command's, where Metal copies the source's.
     CommandCopies,
+    /// The kernel copies a compute command onto another (`compute_command::copy_command`): it
+    /// copies the command's record, which holds the dispatch and the buffers. The consumer gives
+    /// the destination command what it keeps of the source beside it: the threadgroup sizes and
+    /// memory lengths, the barrier, and the pipeline states, of which the record's word
+    /// (`IndirectDispatchLayout::state`) says which the command has.
+    DispatchCopies,
+    /// The kernel gives a command its pipeline state (`compute_command::set_compute_pipeline_state`):
+    /// it writes the low 32 bits of the state's `gpuResourceID` in the command's record
+    /// (`IndirectDispatchLayout::state`). Which state that is only the GPU knows: the consumer runs
+    /// the commands the kernel may write once under each state whose ID it answered, each run the
+    /// commands whose record holds its word.
+    EncodedDispatchState,
+    /// The function gives a render command its pipeline state
+    /// (`render_command::set_render_pipeline_state`): it writes the low 32 bits of the state's
+    /// `gpuResourceID` in the command's record (`IndirectDrawLayout::state`). Which state that is only
+    /// the GPU knows.
+    EncodedDrawState,
     /// The kernel encodes a dispatch (`compute_command::concurrent_dispatch_threadgroups`, or
     /// `concurrent_dispatch_threads` where `threads`) at a threadgroup size of `size`, one fact for
     /// each size it names as a constant, or of one it finds as it runs (`None`). A command's record
@@ -189,6 +207,24 @@ pub enum RuntimeFact {
     EncodedDraw {
         primitive_type: Option<PrimitiveType>,
         indexed: bool,
+    },
+    /// The function encodes a mesh draw (`render_command::draw_mesh_threadgroups` or
+    /// `draw_mesh_threads`) at a threadgroup size of `size` for `stage`, its object or its mesh
+    /// function: one fact for each size it names as a constant, or of one it finds as it runs
+    /// (`None`). A command's record holds its sizes, and the pipeline that draws it runs any its
+    /// device does: the consumer refuses the others at the execution of the commands the function
+    /// may write.
+    EncodedMeshThreadgroup {
+        stage: Stage,
+        size: Option<[u32; 3]>,
+    },
+    /// The function sets a mesh draw's object threadgroup memory length
+    /// (`render_command::set_object_threadgroup_memory_length`): `length` at `index`, `None` for
+    /// either it finds as it runs. No record holds one: the consumer makes the pipelines of the
+    /// commands the function may write with at least that much.
+    EncodedObjectMemory {
+        index: Option<u32>,
+        length: Option<u32>,
     },
     /// The kernel sets a dispatch's barrier (`compute_command::set_barrier`). No record holds one:
     /// the consumer runs each command the kernel may write after the one before it.
@@ -221,9 +257,14 @@ impl RuntimeFact {
             RuntimeFact::StencilBitDraws => "StencilBitDraws",
             RuntimeFact::RobustStorageBuffers => "RobustStorageBuffers",
             RuntimeFact::CommandCopies => "CommandCopies",
+            RuntimeFact::DispatchCopies => "DispatchCopies",
+            RuntimeFact::EncodedDispatchState => "EncodedDispatchState",
+            RuntimeFact::EncodedDrawState => "EncodedDrawState",
             RuntimeFact::EncodedDispatch { .. } => "EncodedDispatch",
             RuntimeFact::EncodedThreadgroupMemory { .. } => "EncodedThreadgroupMemory",
             RuntimeFact::EncodedDraw { .. } => "EncodedDraw",
+            RuntimeFact::EncodedMeshThreadgroup { .. } => "EncodedMeshThreadgroup",
+            RuntimeFact::EncodedObjectMemory { .. } => "EncodedObjectMemory",
             RuntimeFact::EncodedBarrier => "EncodedBarrier",
         }
     }

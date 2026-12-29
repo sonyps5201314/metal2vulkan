@@ -9,26 +9,28 @@
 //!   source states with a level bias merged with an argument buffer's sampler);
 //! - kernels of our own in LLVM text below, over the argument buffer `R` of a sampled texture
 //!   `t`, a written texture `w`, a sampler `s` and a read cube `c` (and, merged with it, `Q` of a
-//!   sampler or `D` of plain data at the same offset), one kernel per structure (two for
-//!   `MemberKind`: a sampler member and a plain-data member); the heap write of `w` meets the
-//!   device's lack.
+//!   sampler or `D` of plain data at the same offset), one kernel per structure; the heap write of
+//!   `w` meets the device's lack.
 //!
-//! `HandleDefinition` has no input: no IR is known to reach it through provenance and access
-//! (`UNREACHED`). The heap groups still refuse what they cannot follow, and `memory::plan`'s tests
-//! assert each of their arms that names it on hand-built bodies. A member-wise `phi` of two packs
-//! that hold one heap texture compiles and lowers as the load it holds (`k_member_phi`).
+//! `HandleDefinition` is met by a texture chosen between a bound one and one in a struct loaded whole
+//! from a plain buffer in a block laid out after the choice (`k_handle_definition`), a load Metal's
+//! compiler does not write; `memory::plan`'s tests assert each arm of the heap groups that names it on
+//! hand-built bodies. A `phi` of two packs that hold one heap texture compiles and lowers as the load
+//! it holds (`k_member_phi`).
 //!
 //! Each outcome is printed before any is judged, so one run names every cause. A buffer of no
 //! layout read as a struct of handles at a constant offset, `engine/ubt_untyped_buffer_texture`'s
 //! `ubt_cast`, compiles (`memory::handles::plain_keys`), and so does a bound texture sampled
-//! through an argument buffer's sampler (`k_slot_heap_sampler`); a pointer loaded from such a buffer is
-//! still `NotArgumentBuffer` (`k_not_argument_buffer`).
+//! through an argument buffer's sampler (`k_slot_heap_sampler`), and a texture read from a place no
+//! metadata names: at an index past its member or in a buffer of no layout, through a pointer read
+//! from memory, made from an integer or merged with one, or where one side of a merge holds a member
+//! of another kind ([`LAYOUTLESS`]).
 //!
 //! No GPU is used.
 
 use crate::device::profile::DeviceProfile;
 use crate::device::{Device, VkFeature};
-use crate::error::{ArgumentBufferCause, Error, Feature, Needs};
+use crate::error::{Error, Feature, Needs};
 use crate::pipeline::testing::{
     compile, description, engine_fixture, link_and_validate, llvm_assemble_text, profile,
     DATALAYOUT,
@@ -100,6 +102,18 @@ define void @k_memory_load_form(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 
   %t = load atomic ptr addrspace(1), ptr addrspace(2) %r monotonic, align 8
 {read}}}
 
+define void @k_handle_definition(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(1) %plain) {{
+entry:
+  %odd = trunc i32 %gid to i1
+  br i1 %odd, label %make, label %join
+join:
+  %t = phi ptr addrspace(1) [ %t1, %make ], [ %plain, %entry ]
+{read}make:
+  %pl = load {{ ptr addrspace(1), i32 }}, ptr addrspace(1) %out, align 8
+  %t1 = extractvalue {{ ptr addrspace(1), i32 }} %pl, 0
+  br label %join
+}}
+
 define void @k_member_phi(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
 entry:
   %t0 = load ptr addrspace(1), ptr addrspace(2) %r, align 8
@@ -137,18 +151,20 @@ j:
 {read}}}
 
 define void @k_pointer_roots(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
-  %p = load ptr addrspace(2), ptr addrspace(1) %out, align 8
+  %w = load i64, ptr addrspace(1) %out, align 8
+  %g = zext i32 %gid to i64
+  %x = xor i64 %w, %g
+  %p = inttoptr i64 %x to ptr addrspace(2)
   %odd = trunc i32 %gid to i1
   %q = select i1 %odd, ptr addrspace(2) %r, ptr addrspace(2) %p
   %t = load ptr addrspace(1), ptr addrspace(2) %q, align 8
 {read}}}
 
 define void @k_nested_address(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
-  %p0 = load ptr addrspace(2), ptr addrspace(1) %out, align 8
-  %o1 = getelementptr inbounds i8, ptr addrspace(1) %out, i64 8
-  %p1 = load ptr addrspace(2), ptr addrspace(1) %o1, align 8
-  %odd = trunc i32 %gid to i1
-  %q = select i1 %odd, ptr addrspace(2) %p0, ptr addrspace(2) %p1
+  %w = load i64, ptr addrspace(1) %out, align 8
+  %g = zext i32 %gid to i64
+  %x = xor i64 %w, %g
+  %q = inttoptr i64 %x to ptr addrspace(2)
   %t = load ptr addrspace(1), ptr addrspace(2) %q, align 8
 {read}}}
 
@@ -190,6 +206,18 @@ define void @k_slot_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) %out, i32
   ret void
 }}
 
+define void @k_sampler_stored(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(2) %bound) {{
+  store ptr addrspace(2) %bound, ptr addrspace(1) %out, align 8
+  ret void
+}}
+
+define void @k_heap_sampler_stored(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
+  %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
+  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
+  store ptr addrspace(2) %s, ptr addrspace(1) %out, align 8
+  ret void
+}}
+
 declare ptr addrspace(2) @air.get_read_sampler()
 declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
 declare {{ <4 x float>, i8 }} @air.read_texture_cube.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, i32)
@@ -197,7 +225,7 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
 declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
 
-!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !27}}
+!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !27, !30, !36, !37}}
 !air.version = !{{!9}}
 !air.language_version = !{{!10}}
 !0 = !{{ptr @k_heap_write, !1, !2}}
@@ -230,17 +258,23 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 !27 = !{{ptr @k_plain_wide, !1, !2}}
 !28 = !{{!3, !7, !8, !29}}
 !29 = !{{i32 3, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !32, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Q", !"air.arg_name", !"q"}}
+!30 = !{{ptr @k_handle_definition, !1, !23}}
 !31 = !{{!3, !7, !8, !33}}
 !32 = !{{i32 0, i32 8, i32 0, !"sampler", !"s0", !"air.indirect_argument", !34}}
 !33 = !{{i32 3, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !35, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"D", !"air.arg_name", !"d"}}
 !34 = !{{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s0"}}
 !35 = !{{i32 0, i32 16, i32 0, !"float4", !"v"}}
+!36 = !{{ptr @k_sampler_stored, !1, !38}}
+!37 = !{{ptr @k_heap_sampler_stored, !1, !2}}
+!38 = !{{!3, !7, !8, !39}}
+!39 = !{{i32 3, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"bound"}}
 "#
     )
 }
 
 /// An argument buffer whose metadata gives it no layout (no `air.struct_type_info`), its first
-/// eight bytes read as a texture.
+/// eight bytes read as a texture: read by an operation that states its access, and by one in the
+/// form before AIR 2.0, which states none.
 fn no_layout() -> String {
     let read = READ;
     format!(
@@ -248,13 +282,22 @@ fn no_layout() -> String {
   %t = load ptr addrspace(1), ptr addrspace(2) %r, align 8
 {read}}}
 
+define void @k_unstated_access(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
+  %t = load ptr addrspace(1), ptr addrspace(2) %r, align 8
+  %v = call <4 x float> @air.read_texture_2d_array.v4f32(ptr addrspace(1) %t, <2 x i32> zeroinitializer, i32 0, i32 0)
+  store <4 x float> %v, ptr addrspace(1) %out, align 16
+  ret void
+}}
+
 declare ptr addrspace(2) @air.get_read_sampler()
 declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare <4 x float> @air.read_texture_2d_array.v4f32(ptr addrspace(1), <2 x i32>, i32, i32)
 
-!air.kernel = !{{!0}}
+!air.kernel = !{{!0, !11}}
 !air.version = !{{!9}}
 !air.language_version = !{{!10}}
 !0 = !{{ptr @k_no_layout, !1, !2}}
+!11 = !{{ptr @k_unstated_access, !1, !2}}
 !1 = !{{}}
 !2 = !{{!3, !7, !8}}
 !3 = !{{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"R", !"air.arg_name", !"r"}}
@@ -273,6 +316,16 @@ fn m3_without(feature: VkFeature) -> Result<DeviceProfile, Error> {
     Ok(Device::from_queries(desc)?.profile().clone())
 }
 
+/// The kernels that read a texture where no metadata names a member of its kind.
+const LAYOUTLESS: [&str; 6] = [
+    "k_member_kind",
+    "k_member_kind_data",
+    "k_member_offset",
+    "k_pointer_roots",
+    "k_not_argument_buffer",
+    "k_nested_address",
+];
+
 /// The cause `e` names, printed as a log line prints it: `None` for an error that is no
 /// `ArgumentBufferTextures` refusal with a cause.
 fn cause_of(e: &Error) -> Option<String> {
@@ -284,16 +337,8 @@ fn cause_of(e: &Error) -> Option<String> {
     }
 }
 
-/// The causes no IR is known to reach through provenance and access, each with why it has no input.
-/// An input that reaches one belongs among the inputs below, and the cause leaves this list.
-const UNREACHED: [(ArgumentBufferCause, &str); 1] = [(
-    ArgumentBufferCause::HandleDefinition,
-    "no IR known to reach it through provenance and access",
-)];
-
-/// Each structure's input reaches its cause, no input reaches a cause of [`UNREACHED`], and the
-/// device's lack of a heap array's features is that cause on each device that lacks one (at least
-/// one does).
+/// Each structure's input reaches its cause, and the device's lack of a heap array's features is that
+/// cause on each device that lacks one (at least one does).
 #[test]
 fn each_argument_buffer_refusal_names_its_cause() {
     let (text, no_layout, aob, ubt) = (
@@ -310,26 +355,23 @@ fn each_argument_buffer_refusal_names_its_cause() {
             compile(&aob, "aob_biased_sampler", &m3).map(|_| ()),
         ),
         (
-            "NoLayout",
-            "k_no_layout",
-            compile(&no_layout, "k_no_layout", &m3).map(|_| ()),
+            "UnstatedAccess",
+            "k_unstated_access",
+            compile(&no_layout, "k_unstated_access", &m3).map(|_| ()),
         ),
     ];
     for (cause, entry) in [
-        ("MemberKind", "k_member_kind"),
-        ("MemberKind", "k_member_kind_data"),
         ("MixedAccess", "k_mixed_access"),
         ("MemoryLoadForm", "k_memory_load_form"),
-        ("MemberOffset", "k_member_offset"),
-        ("PointerRoots", "k_pointer_roots"),
-        ("NotArgumentBuffer", "k_not_argument_buffer"),
-        ("NestedAddress", "k_nested_address"),
-        ("HeapCube", "k_heap_cube"),
+        ("HandleDefinition", "k_handle_definition"),
     ] {
         outcomes.push((cause, entry, compile(&text, entry, &m3).map(|_| ())));
     }
     if let Err(e) = compile(&ubt, "ubt_cast", &m3) {
         panic!("ubt_cast, a buffer of no layout read at a constant offset, is refused: {e}");
+    }
+    if let Err(e) = compile(&text, "k_heap_cube", &m3) {
+        panic!("an argument buffer's cube read by face is refused: {e}");
     }
     if let Err(e) = compile(&text, "k_slot_heap_sampler", &m3) {
         panic!("a bound texture through an argument buffer's sampler is refused: {e}");
@@ -344,15 +386,6 @@ fn each_argument_buffer_refusal_names_its_cause() {
         let named = outcome.as_ref().err().and_then(cause_of);
         if named.as_deref() != Some(*cause) {
             failed.push(line);
-        }
-    }
-    for (cause, why) in UNREACHED {
-        let cause = format!("{cause:?}");
-        eprintln!("{cause}: {why}");
-        for (_, entry, outcome) in &outcomes {
-            if outcome.as_ref().err().and_then(cause_of).as_deref() == Some(cause.as_str()) {
-                failed.push(format!("{cause}: reached by {entry}"));
-            }
         }
     }
     // The heap arrays' features: the heap write of `w` on moltenvk-m3's device without each
@@ -394,6 +427,39 @@ fn each_argument_buffer_refusal_names_its_cause() {
             .push("HeapFeatures: no device without a storage feature refused k_heap_write".into());
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A texture read where no metadata names a member that holds one ([`LAYOUTLESS`], and an argument
+/// buffer of no layout) is the 8 bytes there: each kernel compiles for moltenvk-m3, passes L3 and
+/// accesses the image its one operation names.
+#[test]
+fn a_texture_no_metadata_names_is_the_bytes_read() {
+    let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
+    let (text, no_layout) = (assemble_text(&kernels()), assemble_text(&no_layout()));
+    let named = LAYOUTLESS.map(|entry| (&text, entry));
+    for (lib, entry) in named.into_iter().chain([(&no_layout, "k_no_layout")]) {
+        let a = compile(lib, entry, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let (_, words) = link_and_validate(&a, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        assert!(
+            !image_accesses(&words).is_empty(),
+            "{entry}: no image access"
+        );
+    }
+}
+
+/// A sampler goes into device memory straight from another argument buffer alone (Metal Shading
+/// Language, 2.13.1): the store of an argument buffer's compiles, and the store of a bound one is
+/// refused.
+#[test]
+fn a_bound_sampler_is_not_stored_into_device_memory() {
+    let text = assemble_text(&kernels());
+    let m3 = profile("moltenvk-m3").expect("profile");
+    if let Err(e) = compile(&text, "k_heap_sampler_stored", &m3) {
+        panic!("an argument buffer's sampler stored into device memory is refused: {e}");
+    }
+    let e = (compile(&text, "k_sampler_stored", &m3).map(|_| ()))
+        .expect_err("a bound sampler stored into device memory compiles");
+    assert!(format!("{e:?}").contains("HandleUse"), "{e}");
 }
 
 /// A member-wise `phi` of two packs that each hold the texture one load reads from an argument

@@ -45,15 +45,37 @@ const SPIRV_VAL_RELAXATIONS: [(VkFeature, &str); 4] = [
     (VkFeature::Maintenance8, "--allow-offset-texture-operand"),
 ];
 
+/// The faults of its driver a device's description states, which no Vulkan query does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Faults {
+    /// [`DeviceDescription::quantize_to_f16_unusable`](crate::device::DeviceDescription::quantize_to_f16_unusable).
+    quantize_to_f16: bool,
+    /// [`DeviceDescription::counter_sums_unusable`](crate::device::DeviceDescription::counter_sums_unusable).
+    counter_sums: bool,
+}
+
+impl Faults {
+    /// Those `description` states.
+    pub(crate) fn of(description: &crate::device::DeviceDescription) -> Faults {
+        Faults {
+            quantize_to_f16: description.quantize_to_f16_unusable,
+            counter_sums: description.counter_sums_unusable,
+        }
+    }
+}
+
 /// The normalized, translation-relevant device projection. Opaque; built only by
 /// `Device::from_queries`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceProfile {
     fields: ProfileFields,
+    /// The driver's faults. Beside the fields and not among them: the fingerprint of a profile
+    /// without one is that of its fields alone, which stored observations name.
+    faults: Faults,
     /// [`DeviceProfile::pulls_vertex_attributes`]: the description's
-    /// `pull_vertex_attributes`, beside the fields rather than one of them, so a profile that
-    /// pulls nothing keeps the fingerprint (and the `Debug` text stored observations name) it had
-    /// before the fact existed.
+    /// `pull_vertex_attributes`, beside the fields and the faults rather than among them, so a
+    /// profile that pulls nothing keeps the fingerprint (and the `Debug` text stored observations
+    /// name) it had before the fact existed.
     pull_vertex_attributes: bool,
     /// [`DeviceProfile::fingerprint`], derived once here, where the fields are fixed.
     ///
@@ -68,14 +90,19 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
-    /// The profile of `fields`, pulling every vertex attribute where `pull_vertex_attributes`,
-    /// with its fingerprint derived (the only way to build one): the fingerprint is a function of
-    /// the fields, so holding them together is what keeps it true of them. A test's edit goes
-    /// through `edit`, which only the crate's tests build.
-    pub(crate) fn of(fields: ProfileFields, pull_vertex_attributes: bool) -> DeviceProfile {
-        let fingerprint = fingerprint_of(&fields, pull_vertex_attributes);
+    /// The profile of `fields`, whose device's driver has `faults`, pulling every vertex attribute
+    /// where `pull_vertex_attributes`, with its fingerprint derived (the only way to build one):
+    /// the fingerprint is a function of the fields, so holding them together is what keeps it
+    /// true of them. A test's edit goes through `edit`, which only the crate's tests build.
+    pub(crate) fn of(
+        fields: ProfileFields,
+        faults: Faults,
+        pull_vertex_attributes: bool,
+    ) -> DeviceProfile {
+        let fingerprint = fingerprint_of(&fields, faults, pull_vertex_attributes);
         DeviceProfile {
             fields,
+            faults,
             pull_vertex_attributes,
             fingerprint,
         }
@@ -87,8 +114,14 @@ impl DeviceProfile {
     #[cfg(test)]
     pub(crate) fn edit<T>(&mut self, change: impl FnOnce(&mut ProfileFields) -> T) -> T {
         let answer = change(&mut self.fields);
-        self.fingerprint = fingerprint_of(&self.fields, self.pull_vertex_attributes);
+        self.fingerprint = fingerprint_of(&self.fields, self.faults, self.pull_vertex_attributes);
         answer
+    }
+
+    /// The driver's faults the profile was made with, for a test that makes it again.
+    #[cfg(test)]
+    pub(crate) fn faults(&self) -> Faults {
+        self.faults
     }
 
     /// Whether every `[[stage_in]]` attribute of every render pipeline is pulled through its
@@ -106,6 +139,20 @@ impl DeviceProfile {
     /// [`DeviceProfile::fingerprint`] and read its facts through the accessors.
     pub(crate) fn fields(&self) -> &ProfileFields {
         &self.fields
+    }
+
+    /// Whether the device's `OpQuantizeToF16` is unusable, as its description says
+    /// ([`DeviceDescription::quantize_to_f16_unusable`](crate::device::DeviceDescription::quantize_to_f16_unusable)):
+    /// no module compiled for the profile holds one.
+    pub(crate) fn quantize_to_f16_unusable(&self) -> bool {
+        self.faults.quantize_to_f16
+    }
+
+    /// Whether the device's 64-bit sum of a counter is unusable, as its description says
+    /// ([`DeviceDescription::counter_sums_unusable`](crate::device::DeviceDescription::counter_sums_unusable)):
+    /// a module compiled for the profile adds its halves apart.
+    pub(crate) fn counter_sums_unusable(&self) -> bool {
+        self.faults.counter_sums
     }
 
     /// What the consumer enabled on the device, as the capability vocabulary
@@ -417,9 +464,10 @@ impl DeviceProfile {
     /// A SHA-256 over **every** field.
     ///
     /// The encoding is the derived `Debug` rendering of the profile's fields under a versioned
-    /// domain tag: it is total by construction (a new field is hashed without further code) and
-    /// unambiguous for these types (no free-form strings). Formatting changes across toolchains
-    /// can only change fingerprints, which costs cache misses, never a false hit.
+    /// domain tag, and past it a tag for each fault of the driver the description states: it
+    /// is total by construction (a new field is hashed without further code) and unambiguous for
+    /// these types (no free-form strings). Formatting changes across toolchains can only change
+    /// fingerprints, which costs cache misses, never a false hit.
     ///
     /// Read here, not derived: the profile derived it when it was built, because rendering a
     /// profile with a format table is tens of kilobytes of `Debug` and every stage's compile
@@ -455,11 +503,12 @@ pub(crate) fn fingerprints_derived() -> u64 {
     FINGERPRINTS_DERIVED.with(std::cell::Cell::get)
 }
 
-/// The fingerprint of `fields` ([`DeviceProfile::fingerprint`]): the rendering streams into the
+/// The fingerprint of `fields`, and of each of `faults` that is true
+/// ([`DeviceProfile::fingerprint`]): the rendering streams into the
 /// hash, because a materialized rendering of a profile with a format table is tens of kilobytes
 /// that no input-scaled ledger charge accounts for. A profile that pulls every vertex attribute
-/// adds a tag after the rendering; one that does not hashes the rendering alone.
-fn fingerprint_of(fields: &ProfileFields, pull_vertex_attributes: bool) -> Hash256 {
+/// adds a tag after the faults'; one that does not hashes as it did before the fact existed.
+fn fingerprint_of(fields: &ProfileFields, faults: Faults, pull_vertex_attributes: bool) -> Hash256 {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
     struct Hashing(Sha256);
@@ -475,6 +524,12 @@ fn fingerprint_of(fields: &ProfileFields, pull_vertex_attributes: bool) -> Hash2
     // `Hashing` never fails, and `Debug` of these plain-data types only fails when the
     // writer does.
     let _ = write!(h, "{:?}", fields);
+    if faults.quantize_to_f16 {
+        h.0.update(b"\0quantize-to-f16-unusable");
+    }
+    if faults.counter_sums {
+        h.0.update(b"\0counter-sums-unusable");
+    }
     if pull_vertex_attributes {
         h.0.update(b"\0pull_vertex_attributes");
     }
@@ -642,6 +697,7 @@ pub struct FragmentCaps {
     pub pixel_interlock: bool,
     pub barycentric: bool,
     pub stencil_export: bool,
+    pub post_depth_coverage: bool,
     pub sample_rate_shading: bool,
     pub dual_src_blend: bool,
     pub independent_blend: bool,

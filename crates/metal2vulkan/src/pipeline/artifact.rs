@@ -604,7 +604,8 @@ pub enum PrecisionNote {
     /// footprint, level, anisotropy, decode and comparison, a cube's face at a tie and a subnormal
     /// coordinate's reading are the device's. A linear filter of a 2D texture of one level lies
     /// within about 1/255 of Metal's in any channel on the devices measured, 1.8/255 of an sRGB
-    /// one; the rest is not measured.
+    /// one; the rest is not measured. A constant texel offset is added, as Metal's documentation has
+    /// it, on a repeating or mirrored axis of 3, 5, 6 or 7 texels too, where Apple's GPUs drop it.
     DeviceSampling,
     /// A `float` or `half` math-library function by the device's own instruction: within Vulkan's
     /// precision table for it, where Metal promises 4 to 6 units in the last place precise and its
@@ -673,9 +674,10 @@ pub enum PrecisionNote {
     /// triangulation and the order of blending within a patch may differ.
     TessellationTriangleOrder,
     /// A branch whose arms hold a quad or simdgroup operation that would answer over the branch's
-    /// whole block if Metal's compiler speculated the arms, in a shape no measurement covers. The
-    /// branch keeps the AIR's lanes, so that operation may answer over the lanes that take the arm
-    /// where Metal's answers over the block's.
+    /// whole block if Metal's compiler speculated the arms, in a shape no measurement covers (a loop
+    /// of a literal trip count that a `break` leaves is one). The branch keeps the AIR's lanes, so
+    /// that operation may answer over the lanes that take the arm where Metal's answers over the
+    /// block's.
     UnmeasuredGroupSpeculation,
     /// An extended-range texture's fragment sample at an implicit level or with explicit gradients,
     /// whose texels the shader reads: it takes Vulkan's level of detail and then Metal's level
@@ -783,8 +785,8 @@ pub enum PrecisionNote {
     /// documents the samples that passed the depth and stencil tests. The runtime's render encoder
     /// carries it.
     DeviceOcclusionCount,
-    /// A vertex function's simdgroup or quad operation runs over the vertices the device packs into
-    /// a subgroup, in its lane order. Metal's shading language defines these functions for kernel
+    /// A vertex function's simdgroup or quad operation, a post-tessellation one's included, runs
+    /// over the vertices the device packs into a subgroup, in its lane order. Metal's shading language defines these functions for kernel
     /// and fragment functions alone, and an Apple M3 Max groups 32 consecutive vertices.
     VertexSimdgroupGrouping,
     /// An upload of bytes into a 32-bit float depth. Metal keeps every `float` bit for bit; Vulkan
@@ -825,7 +827,8 @@ pub enum PrecisionNote {
     /// A fragment function reads an extended-range attachment: it decodes the stored code and
     /// rounds it to `half`, where Metal's tile holds the `half` each draw wrote until the store.
     /// After a draw or a clear of the same pass a channel reads within half a code of Metal's;
-    /// after a load it reads Metal's value.
+    /// after a load it reads Metal's value. Of a padded 10-bit attachment that tile's `half` is
+    /// not clamped, so a value outside `[0, 1]` written in the pass reads `0` or `1`.
     ExtendedRangeFetch,
     /// A color input read in place through the attachment's tile image, whose value Vulkan leaves
     /// undefined in a helper invocation on some devices. A derivative of it, or an implicit-level

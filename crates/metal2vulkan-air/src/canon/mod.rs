@@ -56,7 +56,10 @@
 //!    (`choices`). A called function's own memory is read so before its calls copy it. All run over the
 //!    body SCCP specialized, and SCCP runs again where it changed one. **Constant tables**: then a
 //!    pointer loaded from a constant table at an index only the run knows is the `select` chain over
-//!    the table's elements, and SCCP runs again where one was (`const_tables`). **Generic
+//!    the table's elements, and SCCP runs again where one was (`const_tables`). A texture or sampler
+//!    read through a choice of addresses in two objects is a choice of the handles read there
+//!    (`handle_choices`), and at the end one copied as the integer of its bits is the handle itself
+//!    (`handle_words`). **Generic
 //!    pointers**: then each pointer of MSL 4.1's generic address space becomes a pointer of the
 //!    one space every pointer it may hold comes from, or, where the run picks among spaces, a
 //!    pointer of each and which it is; its space queries are answered, and SCCP runs again where
@@ -93,31 +96,39 @@
 //!    (`air.patch_control_point_function`, whose body Metal synthesizes from the vertex descriptor)
 //!    with the entry's control-point input as its pointer operand; `lower::tessellation` lowers it.
 //! 9. **Arm speculation**: a branch whose short arms Metal's backend runs in every lane of the
-//!    branch's block, and whose arms hold a group operation that answers differently there,
-//!    becomes a jump into its arms with a `select` for each value they join with (`speculate`).
-//!    **Rasterization-rate maps**: each `air.map_*_coordinates` call, `float2` or `uint2`, becomes
-//!    Apple's GPU decoder of Metal's parameter data (`rate_map_data`) in plain AIR: word loads
-//!    through the call's map pointer and Apple's arithmetic. **AIR 2.7 simdgroup-matrix block loads and
-//!    stores** take their AIR 2.8 form, their extent, stride and origin built from the elements per
-//!    row, the origin and the constant transpose flag (`legacy_matrix`). **Aggregate accesses**: a
-//!    load or store of a whole array or struct in buffer, threadgroup or stack memory becomes its
-//!    scalar and vector members' accesses, joined by `insertvalue` or split by `extractvalue`
-//!    (`aggregates`). **Constant references**: in a kernel, each plain load of a scalar or vector
-//!    from a `constant T&` parameter's object, at an offset fixed at translation time, is made in
-//!    the entry block where nothing on any path before it may write device memory and no other
-//!    root shares the parameter's pointer, marked speculative, as a speculated arm's load is
-//!    (`const_hoist`). **Addresses in constant expressions**: an operand worked out from the
-//!    integer of a program-scope object's address becomes the instructions it stands for
-//!    (`addresses`). **Interpolants chosen at run time**: in a fragment function, an interpolation
-//!    function whose interpolant is a `select` or a PHI of the entry's, or loaded from thread
-//!    memory that holds them, reads each it may be, and a `select` over which it is takes the
-//!    answer (`interpolant_choice`). **Program-scope bindings**: each load of the pointer or handle
-//!    the global of a bound buffer, texture, sampler or threadgroup memory holds becomes a read of
-//!    the entry's parameter of that argument, its own or one appended (`global_binding`). **Global
-//!    built-in variables**: each `air.get_*` read of a program-scope built-in becomes a read of a
-//!    built-in parameter appended to the entry (`global_builtin`); in OpenCL mode, first, the entry
-//!    takes the three hidden buffers, each OpenCL C work-item read becomes a read of its built-in
-//!    or of the first buffer, and each image format query a read of the third ([`opencl`]).
+//!    branch's block, and whose arms hold a group operation that answers differently there, becomes
+//!    a jump into its arms with a `select` for each value they join with (`speculate`). Where
+//!    functions call one another, or one is not optimized, Metal decides each apart, and so is it
+//!    done before step 6 joins them (`arms`). **Rasterization-rate maps**: each
+//!    `air.map_*_coordinates` call, `float2` or `uint2`, becomes Apple's GPU decoder of Metal's
+//!    parameter data (`rate_map_data`) in plain AIR: word loads through the call's map pointer and
+//!    Apple's arithmetic. **AIR 2.7 simdgroup-matrix block loads and stores** take their AIR 2.8
+//!    form, their extent, stride and origin built from the elements per row, the origin and the
+//!    constant transpose flag (`legacy_matrix`). **Aggregate accesses**: a load or store of a whole
+//!    array or struct in buffer, threadgroup or stack memory becomes its scalar and vector members'
+//!    accesses, joined by `insertvalue` or split by `extractvalue` (`aggregates`). **Constant
+//!    references**: in a kernel, each plain load of a scalar or vector from a `constant T&`
+//!    parameter's object, at an offset fixed at translation time, is made in the entry block where
+//!    nothing on any path before it may write device memory and no other root shares the
+//!    parameter's pointer, marked speculative, as a speculated arm's load is (`const_hoist`).
+//!    **Addresses in constant expressions**: an operand worked out from the integer of a
+//!    program-scope object's address becomes the instructions it stands for, a buffer pointer made
+//!    of a number an instruction of the entry block, and a comparison of two objects' addresses its
+//!    answer, with what is chosen by it (`addresses`). **Unions of pointers**: a slot of thread
+//!    memory that holds pointers into different memories, and a pointer of thread or threadgroup
+//!    memory that may be another's, is the 64-bit integer until it is used (`pointer_unions`).
+//!    **Interpolants chosen at run time**: in a fragment function, an interpolation function whose
+//!    interpolant is a `select` or a PHI of the entry's, or loaded from thread memory that holds
+//!    them, reads each it may be, and a `select` over which it is takes the answer
+//!    (`interpolant_choice`). **Read samplers**: a PHI or `select` whose every side is
+//!    `air.get_read_sampler`'s answer is that answer (`read_sampler`). **Program-scope bindings**:
+//!    each load of the pointer or handle the global of a bound buffer, texture, sampler or
+//!    threadgroup memory holds becomes a read of the entry's parameter of that argument, its own or
+//!    one appended (`global_binding`). **Global built-in variables**: each `air.get_*` read of a
+//!    program-scope built-in becomes a read of a built-in parameter appended to the entry
+//!    (`global_builtin`); in OpenCL mode, first, the entry takes the three hidden buffers, each
+//!    OpenCL C work-item read becomes a read of its built-in or of the first buffer, and each image
+//!    format query a read of the third ([`opencl`]).
 //! 10. **ABI resolution and pruning**: predicate-gated parameters and outputs that are off
 //!     disappear from the entry point, a read of an absent argument takes its absent value (the
 //!     null reference of a resource argument) or is refused, global-valued ABI integers become
@@ -131,6 +142,7 @@
 mod adapt;
 mod addresses;
 mod aggregates;
+mod arms;
 mod async_copy;
 mod block_read;
 mod byval;
@@ -148,9 +160,11 @@ mod discard_sink_tests;
 mod draft;
 #[cfg(test)]
 mod dynamic_tests;
+mod ends;
 mod erase;
 mod fc;
 mod fold;
+mod folded_remainders;
 mod forward;
 mod function_memory;
 pub mod function_table;
@@ -159,6 +173,10 @@ mod generic;
 mod global_binding;
 mod global_builtin;
 mod group_copy;
+mod handle_choices;
+mod handle_fields;
+mod handle_loads;
+mod handle_words;
 mod inline;
 mod interface;
 mod interpolant_choice;
@@ -176,11 +194,14 @@ mod opencl_math;
 mod out;
 mod packed_numbers;
 mod pieces;
+mod pointer_unions;
+mod pointer_words;
 mod promote;
 mod prune;
 mod rate_map;
 pub mod rate_map_data;
 mod reach;
+mod read_sampler;
 mod reads;
 mod recursion;
 mod renumber;
@@ -200,6 +221,7 @@ mod table_copy;
 mod tests;
 mod unroll;
 mod vector_data;
+mod wide_integers;
 mod wide_switch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -343,7 +365,8 @@ pub struct Entry {
     /// Whether the body holds a branch whose arms hold a quad or simdgroup operation that Metal's
     /// backend makes answer over the lanes of the branch's block when it speculates the arms, where
     /// no measurement says whether it speculates them (an arm of an instruction, size or shape no
-    /// probe covers). Such a branch keeps the AIR's lanes; Metal's may be the block's.
+    /// probe covers, a counted loop a `break` leaves). Such a branch keeps the AIR's lanes; Metal's
+    /// may be the block's.
     pub unmeasured_speculation: bool,
 }
 
@@ -590,7 +613,7 @@ pub fn specialize_dynamic(
     // The code the bound constants alone decide never runs goes before anything copies it: the
     // functions left are what inlining takes, and only they are erased. A recursive part's calls
     // are already recorded, so its bodies stay whole.
-    scoped(m, |m, held| {
+    let decided = scoped(m, |m, held| {
         let reached = match &calls {
             Some(calls) => Some(live::narrow(
                 &mut parts,
@@ -603,9 +626,26 @@ pub fn specialize_dynamic(
             None => None,
         };
         erase_functions(&mut parts, reached.as_deref(), &emap, m)?;
+        // Integers of more than 64 bits as the 32-bit words they stand for, before any pass reads a
+        // body.
+        wide_integers::narrowed(&mut parts, reached.as_deref(), m)?;
+        // The comparisons of addresses that are constant expressions, and the choices made on them.
+        addresses::orders(&mut parts, reached.as_deref(), m)?;
+        // Where functions call one another, or one is not optimized, Metal's backend speculates the
+        // arms of each apart: an unoptimized one's as it lies.
+        let apart = arms::apart(&parts, reached.as_deref(), m)?;
+        let mut unmeasured = false;
+        if apart {
+            unmeasured |= arms::speculate(&mut parts, reached.as_deref(), true, m)?;
+        }
         // Each called function's own thread memory read as values, and its choices among constant
         // loads as one load, before its calls copy it.
-        read_values(&mut parts, reached.as_deref(), func, m)
+        read_values(&mut parts, reached.as_deref(), func, m)?;
+        if apart {
+            read_own(&mut parts, func, &mut None, m, held)?;
+            unmeasured |= arms::speculate(&mut parts, reached.as_deref(), false, m)?;
+        }
+        Ok(apart.then_some(unmeasured))
     })?;
     if let Some(calls) = calls {
         calls.release(m);
@@ -613,9 +653,15 @@ pub fn specialize_dynamic(
     // A kernel whose inlined body would be too large has the calls of its large functions merged,
     // or, where that is not enough, keeps those with many callers as one body each.
     if recursion.is_none() && matches!(ep.stage, Stage::Kernel { .. }) {
-        scoped(m, |m, held| merge::merge(&mut parts, &stubs, func, m, held))?;
+        scoped(m, |m, held| {
+            if share::reads_immediates(&parts.funcs, (&parts.types, &parts.consts), func, m, held)?
+            {
+                read_own(&mut parts, func, &mut None, m, held)?;
+            }
+            merge::merge(&mut parts, &stubs, func, m, held)
+        })?;
         recursion = scoped(m, |m, held| {
-            let shared = share::choose(&parts.funcs, &parts.types, func, m, held)?;
+            let shared = share::choose(&parts.funcs, (&parts.types, &parts.consts), func, m, held)?;
             shared
                 .map(|(shared, deep)| {
                     let shared = (shared.as_slice(), deep);
@@ -650,13 +696,14 @@ pub fn specialize_dynamic(
         // no root is new; then each becomes its machine.
         if let Some(rec) = recursion.as_mut() {
             let params = entry_params(&parts, func)?.to_vec();
+            body = rec.reached(body, m)?;
             while let Some(next) = rec.islands(&body, &mut parts, (&params, &emap), m)? {
                 body.release(m);
                 let round = Round {
                     passing: rec.passing(),
                     ..round
                 };
-                body = reinline(next, &mut parts, &mut stubs, &round, m)?;
+                body = rec.reached(reinline(next, &mut parts, &mut stubs, &round, m)?, m)?;
             }
             body = rec.assemble(body, &mut parts, (&stubs, &words), m)?;
         }
@@ -726,62 +773,49 @@ pub fn specialize_dynamic(
         body
     };
 
+    // A choice between two structs of handles, as a function that returns one of two leaves, is one
+    // between each member of theirs.
+    let params = entry_params(&parts, func)?.to_vec();
+    let body = members::chosen(body, &mut parts, &params, m)?;
+
     // SCCP. The body it read is freed as soon as it has run.
     let mut body = solve(body, &mut parts, (&fcs, &name), &mut undefined_reads, m)?;
     // The constant tables that hold samplers, whose addresses have no bytes.
     let samplers = (abi.static_samplers.iter())
         .chain(linked_samplers.groups.iter().flat_map(|(group, _)| group))
         .map(|sampler| sampler.global)
-        .collect();
+        .collect::<BTreeSet<GlobalId>>();
     let tables = const_tables::of_samplers(&parts, &samplers, m)?;
-    let params = entry_params(&parts, func)?.to_vec();
-    loop {
-        // Thread-memory fields that one store wrote, read as its value, and the objects no read is
-        // left of removed: a closure's captured addresses are the captured objects' own (`forward`).
-        // It runs over the body SCCP specialized to the constants, whose size is the variant's, not
-        // the whole function's; SCCP runs again over a body it changed, to fold what the values it
-        // read decide.
-        // The fields several stores write are read as values too, with a PHI where different ones
-        // meet (`promote`), and the choices among constant loads that leaves, each as one load
-        // (`choices`).
-        let (forwarded, read) = forward::forward(body, &mut parts, &params, m)?;
-        let forwarded = match read.values {
-            true => one_load(forwarded, &mut parts, &params, m)?,
-            false => forwarded,
-        };
-        body = match read.changed {
-            true => {
-                let reads = &mut undefined_reads;
-                solve(forwarded, &mut parts, (&fcs, &name), reads, m)?
-            }
-            false => forwarded,
-        };
-        // A copy of an element of a table of samplers, whose address may be one just read, is its
-        // members' loads and stores, whose values are read as the others are.
-        let (split, changed) = const_tables::copied(body, &mut parts, &tables, m)?;
-        body = split;
-        if !changed {
-            break;
-        }
-    }
-    // A pointer loaded from a constant table at an index only the run knows is the `select` chain
-    // over the table's elements: a `constexpr` sampler table read at a dynamic index, through the
-    // table's own address or one `forward` read back from thread memory. SCCP runs again over a
-    // body that changed, to fold what the elements decide.
-    let (tabled, changed) = const_tables::fold(body, &mut parts, func, &tables, m)?;
-    body = if changed {
-        solve(tabled, &mut parts, (&fcs, &name), &mut undefined_reads, m)?
-    } else {
-        tabled
-    };
+    let arguments = handle_words::Arguments::of(&parts, &params, ep.params.iter(), m)?;
+    let known = (&fcs, &name);
+    body = memory_read(
+        body,
+        &mut parts,
+        (func, &params, &tables, &arguments),
+        known,
+        &mut undefined_reads,
+        m,
+    )?;
     // MSL 4.1's generic pointers, each a pointer of the one space its pointers come from; SCCP
     // runs again over a body whose space queries that answered.
     let (resolved, queried) = generic::resolve(body, &mut parts, func, &name, m)?;
-    body = if queried {
-        solve(resolved, &mut parts, (&fcs, &name), &mut undefined_reads, m)?
-    } else {
-        resolved
+    body = match queried {
+        Some(true) => solve(resolved, &mut parts, (&fcs, &name), &mut undefined_reads, m)?,
+        _ => resolved,
     };
+    // What was copied through one is thread memory's now: a struct of handles an unoptimized program
+    // passes by value.
+    if queried.is_some() {
+        body = memory_read(
+            body,
+            &mut parts,
+            (func, &params, &tables, &arguments),
+            known,
+            &mut undefined_reads,
+            m,
+        )?;
+    }
+    m.release(arguments.bytes());
     // Loops whose trip count the constants decided, unrolled where their counters decide a texel
     // offset of their body, in nests of at most `unroll::OFFSET_TRIPS` runs, and kept: every
     // offset is then a constant. SCCP after each round folds the copies' offsets.
@@ -837,14 +871,23 @@ pub fn specialize_dynamic(
     }
     post_check(&body, &parts, &stubs, &name, &control_points(ep), m)?;
     // A branch's short arms that Metal's backend speculates, where a group operation in them
-    // answers over the lanes of the branch's block.
-    let (body, unmeasured_speculation) = {
-        let f = parts
-            .funcs
-            .get(func)
-            .ok_or_else(|| invariant("entry out of range"))?;
-        let tys = entry_params(&parts, func)?;
-        speculate::expand(body, (&parts.types, &parts.consts), (tys, &f.params), m)?
+    // answers over the lanes of the branch's block: decided above where the entry is not all of its
+    // program.
+    let (body, unmeasured_speculation) = match decided {
+        Some(unmeasured) => (body, unmeasured),
+        None => {
+            let f = parts
+                .funcs
+                .get(func)
+                .ok_or_else(|| invariant("entry out of range"))?;
+            let of = speculate::Of {
+                param_tys: entry_params(&parts, func)?,
+                params: &f.params,
+                attrs: None,
+                funcs: &parts.funcs,
+            };
+            speculate::expand(body, (&parts.types, &parts.consts), of, m)?
+        }
     };
     // Rasterization-rate maps: each map call, `float2` or `uint2`, becomes Apple's GPU decoder of
     // the parameter data, word loads through its own map pointer.
@@ -863,10 +906,17 @@ pub fn specialize_dynamic(
     // Aggregate loads and stores of buffer, threadgroup and stack memory as their members'
     // accesses.
     let body = aggregates::expand(body, &mut parts, func, m)?;
+    // The choices between structs that thread memory read as a value leaves, as above, and the structs
+    // too large for lowering to hold as one value.
+    let body = members::chosen(body, &mut parts, &params, m)?;
     // Threadgroup pointers kept in memory threads share, held there as integers.
     let body = shared_pointers::expand(body, &mut parts, &params, m)?;
+    // Pointers of a union into different memories, held as the integers they are until used.
+    let body = pointer_unions::expand(body, &mut parts, &params, m)?;
     // The address of a program-scope object that a constant expression makes an integer.
     let body = addresses::expand(body, &mut parts, m)?;
+    // The buffer pointers it makes of numbers, a list's end mark among them.
+    let body = addresses::marks(body, &parts, m)?;
     // A kernel's plain loads of its constant references, made in its entry block where nothing
     // before them may write device memory.
     let body = if matches!(ep.stage, Stage::Kernel { .. }) {
@@ -885,6 +935,8 @@ pub fn specialize_dynamic(
     } else {
         body
     };
+    // A choice among read samplers is the read sampler.
+    let body = read_sampler::expand(body, &parts, m)?;
     // A simdgroup reduction before a discard that Metal's compiler moves past it is placed after
     // the discard, where the fragment lowering gives Metal's lanes.
     let body = if matches!(ep.stage, Stage::Fragment { .. }) {
@@ -964,9 +1016,22 @@ pub fn specialize_dynamic(
             }
         }
     }
+    // An element `k % n` whose quotient is part of another index is read at the remainder.
+    folded_remainders::expand(&mut parts, func, m)?;
+    // A load a texture operation and an access both take is one of each.
+    handle_loads::expand(&mut parts, func, m)?;
+    // A texture or sampler moved as the integer of its bits is moved as the pointer it is.
+    let types = entry_params(&parts, func)?;
+    let bound = ep.params.iter().chain(&absent);
+    let arguments = handle_words::Arguments::of(&parts, types, bound, m)?;
+    let fields = handle_fields::Fields::of(&structs, ep.params.iter().chain(&absent), m)?;
+    handle_words::expand(&mut parts, func, (&arguments, &fields), &samplers, m)?;
+    m.release(fields.bytes());
     // A texture or sampler table copied into thread memory is copied handle by handle, so lowering
     // follows each handle it stores; a removed table's handles included.
-    table_copy::expand(&mut parts, func, ep.params.iter().chain(&absent), m)?;
+    let tables = ep.params.iter().chain(&absent);
+    table_copy::expand(&mut parts, func, tables, &arguments, m)?;
+    m.release(arguments.bytes());
     let absent_handles = interface::absent_arguments(&mut parts, func, &ep, &absent, m)?;
     // What nothing observes goes before pruning, so nothing it alone reaches is kept.
     interface::unobserved_code(&mut parts, func, &ep, m)?;
@@ -1063,12 +1128,24 @@ pub fn specialize_dynamic(
     })
 }
 
+/// What is known of the function constants, and the entry's name.
+type Known<'a> = (&'a HashMap<GlobalId, sccp::FcState>, &'a DiagName);
+
+/// The entry, its parameters' types, the constant tables that hold samplers, and the entry's texture
+/// and sampler arguments.
+type Handles<'a> = (
+    FuncId,
+    &'a [TypeId],
+    &'a BTreeSet<GlobalId>,
+    &'a handle_words::Arguments,
+);
+
 /// SCCP over `body` with the module's constants and the function constants `fcs`: the body it
 /// leaves, its reads of undefined values added to `reads`.
 fn solve(
     mut body: Body,
     parts: &mut ModuleParts,
-    (fcs, name): (&HashMap<GlobalId, sccp::FcState>, &DiagName),
+    (fcs, name): Known<'_>,
     reads: &mut BTreeSet<u32>,
     m: &mut Meter,
 ) -> Result<Body, Error> {
@@ -1080,6 +1157,59 @@ fn solve(
     };
     reads.extend(sccp::run(&mut body, &mut cx, m)?);
     Ok(body)
+}
+
+/// `body`, whose entry takes `params`, with the thread memory it reads back read as the values stored
+/// there, down to the elements it copies out of the constant `tables` that hold samplers.
+fn memory_read(
+    mut body: Body,
+    parts: &mut ModuleParts,
+    (func, params, tables, arguments): Handles<'_>,
+    known: Known<'_>,
+    reads: &mut BTreeSet<u32>,
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    loop {
+        // Thread-memory fields that one store wrote, read as its value, and the objects no read is
+        // left of removed: a closure's captured addresses are the captured objects' own (`forward`).
+        // It runs over the body SCCP specialized to the constants, whose size is the variant's, not
+        // the whole function's; SCCP runs again over a body it changed, to fold what the values it
+        // read decide.
+        // The fields several stores write are read as values too, with a PHI where different ones
+        // meet (`promote`), and the choices among constant loads that leaves, each as one load
+        // (`choices`).
+        let (forwarded, read) = forward::forward(body, parts, params, m)?;
+        let forwarded = match read.values {
+            true => one_load(forwarded, parts, params, m)?,
+            false => forwarded,
+        };
+        body = match read.changed {
+            true => solve(forwarded, parts, known, reads, m)?,
+            false => forwarded,
+        };
+        // A copy of an element of a table of samplers, whose address may be one just read, is its
+        // members' loads and stores, whose values are read as the others are.
+        let (split, copied) = const_tables::copied(body, parts, tables, m)?;
+        // A handle read through a choice between a program-scope sampler and an argument's is the
+        // choice between the two handles, one of them a load of such a table.
+        let (chosen, apart) = handle_choices::apart(split, parts, (params, arguments), tables, m)?;
+        body = match apart {
+            true => solve(chosen, parts, known, reads, m)?,
+            false => chosen,
+        };
+        if !copied && !apart {
+            break;
+        }
+    }
+    // A pointer loaded from a constant table at an index only the run knows is the `select` chain
+    // over the table's elements: a `constexpr` sampler table read at a dynamic index, through the
+    // table's own address or one `forward` read back from thread memory. SCCP runs again over a
+    // body that changed, to fold what the elements decide.
+    let (tabled, changed) = const_tables::fold(body, parts, func, tables, m)?;
+    match changed {
+        true => solve(tabled, parts, known, reads, m),
+        false => Ok(tabled),
+    }
 }
 
 /// The entry's visible-function-table parameters.
@@ -1182,34 +1312,46 @@ fn read_values(
         let mut layouts: Option<TypeLayouts> = None;
         for index in 0..parts.funcs.len() {
             let f = FuncId::from_index(index).ok_or_else(|| invariant("function id space"))?;
-            let taken = reached.is_none_or(|r| r.get(index).copied().unwrap_or(false));
-            let body = parts.funcs.get(f).filter(|_| taken && f != func);
-            let body = body.and_then(|f| f.body.clone());
-            let Some(body) = body.filter(|b| promote::has_memory(b)) else {
-                continue;
-            };
-            let layouts = match &mut layouts {
-                Some(layouts) => layouts,
-                none => {
-                    let all = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
-                    *held += forward::layout_bytes(parts);
-                    none.insert(all)
-                }
-            };
-            m.tick(1)?;
-            let params = parts.params(f).unwrap_or_default().to_vec();
-            let read = promote::promoted(&body, parts, (&*layouts, params.as_slice()), m)?;
-            drop(body);
-            let Some(read) = read else {
-                continue;
-            };
-            let read = one_load(read, parts, &params, m)?;
-            if let Some(function) = parts.funcs.get_mut(f) {
-                function.set_body(read, m);
+            if f != func && reached.is_none_or(|r| r.get(index).copied().unwrap_or(false)) {
+                read_own(parts, f, &mut layouts, m, held)?;
             }
         }
         Ok(())
     })
+}
+
+/// [`read_values`] of function `f`; `layouts` are those of the module's types once one is read.
+fn read_own(
+    parts: &mut ModuleParts,
+    f: FuncId,
+    layouts: &mut Option<TypeLayouts>,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<(), Error> {
+    let body = parts.funcs.get(f).and_then(|f| f.body.clone());
+    let Some(body) = body.filter(|b| promote::has_memory(b)) else {
+        return Ok(());
+    };
+    let layouts = match layouts {
+        Some(layouts) => layouts,
+        none => {
+            let all = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
+            *held += forward::layout_bytes(parts);
+            none.insert(all)
+        }
+    };
+    m.tick(1)?;
+    let params = parts.params(f).unwrap_or_default().to_vec();
+    let read = promote::promoted(&body, parts, (&*layouts, params.as_slice()), m)?;
+    drop(body);
+    let Some(read) = read else {
+        return Ok(());
+    };
+    let read = one_load(read, parts, &params, m)?;
+    if let Some(function) = parts.funcs.get_mut(f) {
+        function.set_body(read, m);
+    }
+    Ok(())
 }
 
 /// Function `func`'s body `inlined` (its own body when `None`) with its no-op pointer casts
@@ -1358,8 +1500,8 @@ fn inline_rounds(
 }
 
 /// `body` with its thread memory read as values ([`forward`]) where the program takes the address of
-/// a function of its own, or compares pointers beside functions that a table can hold: a function
-/// pointer it keeps in a variable, as every one is in a library compiled without optimization, is
+/// a function of its own, or compares pointers that can be a table's entries: a function pointer it
+/// keeps in a variable, as every one is in a library compiled without optimization, is
 /// devirtualized as the function stored there.
 fn held_functions(
     body: Body,
@@ -1368,7 +1510,7 @@ fn held_functions(
     m: &mut Meter,
 ) -> Result<Body, Error> {
     let held = promote::has_memory(&body)
-        && (words.taken() || words.any() && function_memory::compares(&body, parts, params, m)?);
+        && (words.taken() || function_memory::compares(&body, parts, params, words.any(), m)?);
     if !held {
         return Ok(body);
     }
@@ -1508,7 +1650,7 @@ fn control_points(ep: &EntryPoint) -> Vec<(u32, FuncId)> {
         .iter()
         .filter_map(|p| match &p.role {
             ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) => {
-                Some((p.param, *function))
+                function.map(|f| (p.param, f))
             }
             _ => None,
         })
@@ -1524,13 +1666,8 @@ fn remap_control_points(ep: &mut EntryPoint, fmap: &[Option<FuncId>]) {
         let ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) = &mut p.role else {
             return true;
         };
-        match fmap.get(function.index()).copied().flatten() {
-            Some(f) => {
-                *function = f;
-                true
-            }
-            None => false,
-        }
+        *function = function.and_then(|f| fmap.get(f.index()).copied().flatten());
+        function.is_some()
     });
 }
 

@@ -532,6 +532,12 @@ impl Cx<'_> {
 
     /// The `MTLBufferBinding` of a buffer or argument buffer parameter: its pointee's type,
     /// size and alignment, its struct, and itself as a pointer.
+    ///
+    /// A buffer that neither names its type nor describes a structure, as Apple's OpenGL front end
+    /// writes each, may leave its size and its alignment out: each then answers 0, as `void`'s do,
+    /// which says that nothing states it and asks no length of the buffer bound. The IR does not
+    /// say them either: its type of the parameter may be another than the program declares
+    /// (`abi::check`).
     fn buffer(
         &self,
         arg: u32,
@@ -539,7 +545,13 @@ impl Cx<'_> {
         b: &BufferArg,
         argument_buffer: bool,
     ) -> Result<BufferBinding, Error> {
-        let (size, natural) = self.size_align(arg, ty)?;
+        let (size, natural) = match (&ty.name, b.layout, argument_buffer) {
+            (None, None, false) => {
+                let stated = |of: Option<u32>| of.map_or(0, u64::from);
+                (stated(ty.size), stated(ty.align))
+            }
+            _ => self.size_align(arg, ty)?,
+        };
         let align = pointer_align(b.space, natural);
         let mut reached = Reached::default();
         let (data_type, element) =
@@ -563,7 +575,7 @@ impl Cx<'_> {
     }
 
     /// A pointee's data type and, for a struct, its members (an argument buffer's when
-    /// `argument_buffer`).
+    /// `argument_buffer`). A type that is neither laid out nor named is `None`.
     fn pointee(
         &self,
         arg: u32,
@@ -575,9 +587,11 @@ impl Cx<'_> {
         match layout {
             Some(r) => Ok((DataType::Struct, reached.place(r, argument_buffer))),
             None => {
-                let name = self.type_name(arg, ty)?;
-                let dt =
-                    pointee_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
+                let Some(name) = &ty.name else {
+                    return Ok((DataType::None, TypeDetail::Plain));
+                };
+                let dt = pointee_type(&name.to_string())
+                    .ok_or_else(|| self.gap(Some(arg), Some(name)))?;
                 Ok((dt, TypeDetail::Plain))
             }
         }

@@ -21,6 +21,8 @@ struct Kernel<'a> {
     dev: TypeId,
     /// Words of the thread's own.
     own: [Value; 4],
+    /// The address of a function constant of value 3.
+    three: Value,
     /// The block the builder is in.
     at: BlockId,
 }
@@ -44,6 +46,19 @@ impl Kernel<'_> {
             Callee::Direct(self.helper),
             &[arg(0), own, x],
         )
+    }
+
+    /// A barrier in the kernel's own body.
+    fn meet(&mut self) {
+        let (void, i32t) = (self.f.module().void(), self.i32t);
+        let (two, one) = (self.word(2), self.word(1));
+        let args = [two, one];
+        air_call(&mut self.f, "air.wg.barrier", void, &[i32t, i32t], &args);
+    }
+
+    /// `n` calls of the helper, one after another.
+    fn row(&mut self, n: u64, x: Value) -> Value {
+        (0..n).fold(x, |x, _| self.help(0, x))
     }
 
     fn phi(&mut self, incoming: Vec<(Value, BlockId)>) -> Value {
@@ -112,6 +127,9 @@ fn kernel_of(barrier: bool, body: impl FnOnce(&mut Kernel<'_>, Value) -> Value) 
     }
     h.ret(Some(v));
     let helper = h.finish();
+    let three = fc_global(&mut m, "three", i32t);
+    let constants = vec![fc_decl(0, three, i32t)];
+    let three = m.global_addr(three);
     let fty = m.fn_ty(void, &[dev]);
     let mut f = m.define("k", fty);
     let one = f.module().const_int(i32t, 1);
@@ -123,6 +141,7 @@ fn kernel_of(barrier: bool, body: impl FnOnce(&mut Kernel<'_>, Value) -> Value) 
         i32t,
         dev,
         own,
+        three,
         at: BlockId::new(0),
     };
     let v = body(&mut k, x);
@@ -136,8 +155,9 @@ fn kernel_of(barrier: bool, body: impl FnOnce(&mut Kernel<'_>, Value) -> Value) 
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let abi = abi(vec![kernel(k, vec![buffer(0, 0)])], Vec::new());
-    specialize(module, &abi, &request(&[]), &mut meter()).unwrap()
+    let abi = abi(vec![kernel(k, vec![buffer(0, 0)])], constants);
+    let request = request(&[(0, int(3))]);
+    specialize(module, &abi, &request, &mut meter()).unwrap()
 }
 
 /// How many copies of the helper the entry's body has.
@@ -289,10 +309,13 @@ fn a_function_with_many_calls_left_keeps_one_body() {
 }
 
 /// A kernel whose switch's arms call, and after it `n` loops, a call in each turn of each; with
-/// `skips`, a turn can go without.
-fn loops(n: u64, skips: bool) -> Entry {
+/// `skips`, a turn can go without. With `meets`, a barrier is before the loops.
+fn loops(n: u64, skips: bool, meets: bool) -> Entry {
     kernel_of(false, |k, x| {
         let v = k.arms(x, ARMS, |_| 0);
+        if meets {
+            k.meet();
+        }
         (0..n).fold(v, |v, _| {
             let (header, exit) = (k.f.block(), k.f.block());
             let (calls, latch) = (k.f.block(), k.f.block());
@@ -335,17 +358,23 @@ fn has_frames(e: &Entry) -> bool {
 #[test]
 fn a_body_of_many_times_the_other_form_s_text_is_not_made() {
     // The switch's call is one copy, and each loop after it keeps its own.
-    let few = loops(1, true);
+    let few = loops(1, true, false);
     assert_eq!((copies(&few), has_frames(&few)), (2, false));
     // Ten copies, against one body and the walk to it and back.
-    let many = loops(9, true);
+    let many = loops(9, true, false);
     assert_eq!((copies(&many), has_frames(&many)), (1, true));
+    // The walk's loop would lead through the barrier.
+    let meets = loops(9, true, true);
+    assert_eq!((copies(&meets), has_frames(&meets)), (10, false));
 }
 
 #[test]
 fn loops_that_call_in_each_turn_share_one_copy() {
-    let e = loops(9, false);
+    let e = loops(9, false, false);
     assert_eq!((copies(&e), has_frames(&e)), (1, false));
+    // One for what is before the barrier, and one for all loops after it.
+    let e = loops(9, false, true);
+    assert_eq!((copies(&e), has_frames(&e)), (2, false));
 }
 
 #[test]
@@ -370,6 +399,136 @@ fn a_loop_s_calls_in_a_row_go_round_to_one_copy() {
         next
     });
     assert_eq!(copies(&e), 1);
+}
+
+/// A constant read between two calls that merge comes to its branch behind them through a variable,
+/// and what the constant leaves dead there goes all the same.
+#[test]
+fn a_block_a_constant_leaves_dead_goes_though_calls_come_before_its_branch() {
+    for switched in [false, true] {
+        let e = kernel_of(false, |k, x| {
+            let half = |k: &mut Kernel<'_>, v| (0..ARMS / 2 + 1).fold(v, |v, _| k.help(0, v));
+            let v = half(k, x);
+            let three = k.three;
+            let gate = load(&mut k.f, k.i32t, three);
+            let v = half(k, v);
+            let (live, gone) = match switched {
+                true => {
+                    let ways = k.switch(gate, 5);
+                    (ways[3], vec![ways[0], ways[1], ways[2], ways[4]])
+                }
+                false => {
+                    let (live, gone) = (k.f.block(), k.f.block());
+                    let (i1, two) = (k.f.module().int(1), k.word(2));
+                    let c = k.f.push(i1, InstKind::icmp(IntPredicate::Ult, gate, two));
+                    k.f.cond_br(c, gone, live);
+                    (live, vec![gone])
+                }
+            };
+            for gone in gone {
+                k.enter(gone);
+                let (gone, number) = (k.help(0, v), k.word(4321));
+                store(&mut k.f, gone, arg(0));
+                store(&mut k.f, number, arg(0));
+                k.f.br(live);
+            }
+            k.enter(live);
+            v
+        });
+        assert_eq!(copies(&e), 1, "{switched}");
+        assert!(!body_text(&e).contains("4321"), "{switched}");
+    }
+}
+
+#[test]
+fn calls_in_a_row_go_round_on_each_side_of_a_barrier() {
+    let e = kernel_of(false, |k, x| {
+        let v = k.row(ARMS, x);
+        k.meet();
+        let v = k.row(ARMS, v);
+        k.meet();
+        k.row(ARMS, v)
+    });
+    assert_eq!(copies(&e), 3);
+    // The barrier in one arm alone: the arm's calls and those behind it go round each by themselves.
+    let e = kernel_of(false, |k, x| {
+        let v = k.row(ARMS, x);
+        let ways = k.switch(x, 2);
+        let join = k.f.block();
+        k.enter(ways[0]);
+        k.meet();
+        let a = k.row(ARMS, v);
+        k.f.br(join);
+        k.enter(ways[1]);
+        k.f.br(join);
+        k.enter(join);
+        let v = k.phi(vec![(a, ways[0]), (v, ways[1])]);
+        k.row(ARMS, v)
+    });
+    assert_eq!(copies(&e), 3);
+}
+
+/// Per block of the entry's body, whether a path leads from it back to it, for those with a
+/// barrier, and how many there are.
+fn barriers_in_loops(e: &Entry) -> (usize, usize) {
+    let body = e.module.func(e.func).unwrap().body.as_ref().unwrap();
+    let text = |b| {
+        body.block_insts(b)
+            .filter(|(_, i)| crate::canon::share::meets(&i.kind))
+    };
+    let mut found = (0, 0);
+    for b in body.blocks.ids().filter(|&b| text(b).count() > 0) {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut open: Vec<BlockId> = body.successors(b).collect();
+        while let Some(at) = open.pop() {
+            if seen.insert(at) {
+                open.extend(body.successors(at));
+            }
+        }
+        found = (found.0 + usize::from(seen.contains(&b)), found.1 + 1);
+    }
+    found
+}
+
+#[test]
+fn a_loop_whose_threads_meet_in_each_turn_goes_round_beside_the_barrier() {
+    let of = |barrier: bool| {
+        kernel_of(false, |k, x| {
+            let (header, exit) = (k.f.block(), k.f.block());
+            let state = k.own[3];
+            store(&mut k.f, x, state);
+            k.f.br(header);
+            k.enter(header);
+            let held = load(&mut k.f, k.i32t, state);
+            let v = k.row(ARMS, held);
+            if barrier {
+                k.meet();
+            }
+            let v = k.row(ARMS, v);
+            store(&mut k.f, v, state);
+            let i1 = k.f.module().int(1);
+            let more = k.f.push(i1, InstKind::icmp(IntPredicate::Ult, v, x));
+            k.f.cond_br(more, header, exit);
+            k.enter(exit);
+            // Past the bound on both sides, and outside the loop.
+            k.row(ARMS, v)
+        })
+    };
+    // The loop's turns all call, so its calls and those after it are one round's; the barrier keeps
+    // the loop, and in it a round for each side.
+    assert_eq!(copies(&of(false)), 1);
+    let e = of(true);
+    assert_eq!((copies(&e), barriers_in_loops(&e)), (3, (1, 1)));
+}
+
+#[test]
+fn a_barrier_is_in_no_round() {
+    let e = kernel_of(false, |k, x| {
+        let v = k.row(ARMS, x);
+        k.meet();
+        k.row(ARMS, v)
+    });
+    assert_eq!((copies(&e), barriers_in_loops(&e)), (2, (0, 1)));
 }
 
 #[test]

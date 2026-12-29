@@ -295,6 +295,7 @@ pub(crate) mod on_device {
         TextureUsage,
     };
     use ash::vk;
+    use metal2vulkan_devtools::waits::{others_cpu, threads, waited, HANGS};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -374,11 +375,28 @@ pub(crate) mod on_device {
         }
     }
 
+    /// Waits until `done`, for [`PATIENCE`] and as long after it as this process's other threads
+    /// still work ([`waited`]): a CPU device's work is theirs, and a loaded host holds it up.
+    #[track_caller]
     pub(crate) fn within(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + PATIENCE;
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(1));
+        let (began, cpu) = (Instant::now(), others_cpu());
+        let came = waited((PATIENCE, HANGS), others_cpu, |silent| {
+            let deadline = Instant::now() + silent;
+            while !done() {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Some(())
+        });
+        if came.is_none() {
+            let worked = (others_cpu().zip(cpu)).map(|(now, cpu)| now.saturating_sub(cpu));
+            panic!(
+                "timed out waiting for {what}: in {:?} the other threads worked for {worked:?}; now: {}",
+                began.elapsed(),
+                threads()
+            );
         }
     }
 
@@ -755,8 +773,10 @@ pub(crate) mod on_device {
             None => "completion pairings".to_owned(),
         };
         let lost = Arc::clone(&device.core().stands.lost);
+        let calls = Arc::clone(&device.core().submit_calls);
         body(name, instance, device);
         within("the teardown", || counters.gauges() == Gauges::default());
+        assert_eq!(calls.recording(), 0, "{name}: command buffers recording");
         let metrics = counters.metrics();
         assert_eq!(
             metrics.waits_behind_counter, 0,
@@ -1049,8 +1069,11 @@ pub(crate) mod on_device {
                     .expect("a completed handler");
                 command_buffer.commit().expect("a commit");
                 finished(name, &command_buffer);
+                // The scheduled handler and the submitted one run on two threads.
+                let mut lines = log.lines();
+                lines[..2].sort_unstable();
                 assert_eq!(
-                    log.lines(),
+                    lines,
                     [
                         "open scheduled Scheduled",
                         "open submitted",
@@ -2984,7 +3007,7 @@ pub(crate) mod on_device {
                             cb.wait_until_completed(),
                             Err(Error::Refused(Refusal::WaitOnOwnThread))
                         );
-                        log.push(format!("{label} {:?} {refused}", cb.status()));
+                        log.push(format!("{label} {refused}"));
                     })
                     .unwrap();
                 }
@@ -2992,8 +3015,8 @@ pub(crate) mod on_device {
             };
             let expected = [
                 "cb scheduled Scheduled",
-                "first Scheduled true",
-                "second Scheduled true",
+                "first true",
+                "second true",
                 "cb completed Completed None",
             ];
             behind_busy(name, &device, &writer, |busy, _, _| {
@@ -3034,7 +3057,11 @@ pub(crate) mod on_device {
                 let log = noted(&cb);
                 cb.commit().unwrap();
                 finished(name, &cb);
-                assert_eq!(log.lines(), expected, "{name}: empty {empty}");
+                // Its scheduled handler, on another thread, may run beside them.
+                let mut lines = log.lines();
+                let scheduled = (lines.iter()).position(|line| line == expected[0]);
+                lines.remove(scheduled.expect("its scheduled handler ran"));
+                assert_eq!(lines, expected[1..], "{name}: empty {empty}");
             }
         });
     }

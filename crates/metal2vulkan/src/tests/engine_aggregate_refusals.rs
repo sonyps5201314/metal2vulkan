@@ -1,29 +1,24 @@
 //! Every refusal of an aggregate that holds a pointer names the structure it met.
 //!
-//! The arith family follows such an aggregate's members through insertion and extraction chains,
-//! constants and member-wise phis (`lower::arith::aggregate`). Where it stops, the refusal names
-//! why: one kernel of our own per structure, in LLVM text below, compiled for moltenvk-m3 unless
-//! named:
+//! The arith family follows such an aggregate's members through insertion and extraction chains and
+//! constants (`lower::arith::aggregate`). Where it stops, the refusal names why: one kernel of our
+//! own per structure, in LLVM text below, compiled for moltenvk-m3 unless named:
 //!
-//! - `k_phi_null`: a member-wise phi whose thread pointer member only an undefined and a null pointer
-//!   reach, so no value gives it a form: `Lowering(Access)`, `PointerJoin`, as a pointer phi whose
-//!   sides the lowering cannot hold in one form. `k_phi_device_null`, the same of a device pointer,
-//!   whose null has a form, compiles;
-//! - `k_phi_ptr_vector`: a member-wise phi with a vector of pointers as a member:
-//!   `Lowering(Access)`, `PointerInAggregate`;
 //! - `k_chain`: an extraction behind an insertion chain of more than 4096 links, past the bound on
 //!   the walk: `LimitExceeded(WorkUnits)`;
-//! - `k_phi_deep`, `k_phi_count` and `k_phi_leaves`: a member-wise phi nested more than 8 levels
-//!   deep, of more than 256 members, and of more than 256 scalar leaves: `Lowering(Arith)`,
-//!   `AggregateSize`;
 //! - `k_accel_handle`: an extraction of an acceleration structure out of an insertion chain, a
 //!   handle of a class other than a texture's or a sampler's: `Lowering(Access)`, `HandleClass`,
 //!   on amd-780m-radv, which answers the ray-query query (moltenvk-m3 refuses the acceleration
 //!   structure itself first, as `RayTracing`).
 //!
-//! An aggregate that holds no pointer is held as one composite value, within the same bounds:
-//! `k_plain_wide` and `k_plain_deep`, a phi of an array of 300 `i32`s and of an `i32` nested in
-//! 10 one-member structs, are refused as `Lowering(Arith)`, `AggregateSize`.
+//! A phi of such aggregates is one of each member read (`canon::members`), and compiles whatever the
+//! aggregate holds beside: a thread or a device pointer that only an undefined and a null one reach
+//! (`k_phi_null`, `k_phi_device_null`), a vector of pointers (`k_phi_ptr_vector`), a nest 10 levels deep
+//! (`k_phi_deep`), 300 members (`k_phi_count`) and more than 256 scalar leaves (`k_phi_leaves`).
+//!
+//! An aggregate that holds no pointer is held as one composite value within the arith family's
+//! bounds, and past them is one of each member read too: `k_plain_wide` and `k_plain_deep`, a phi of an
+//! array of 300 `i32`s and of an `i32` nested in 10 one-member structs, compile.
 //!
 //! Each outcome is printed before any is judged, so one run names every structure.
 //!
@@ -100,15 +95,12 @@ fn module() -> String {
         &format!("  %b = insertvalue {vector} poison, i32 1, 1\n"),
         "1",
     );
-    let chain = format!("{{ ptr addrspace(1), [{LINKS} x i32], i32 }}");
+    let chain = "{ ptr addrspace(1), i32, i32 }";
     text += &format!(
         "define void @k_chain({PARAMS}) {{\n  %c0 = insertvalue {chain} poison, ptr addrspace(1) %t0, 0\n"
     );
     for k in 0..LINKS {
-        text += &format!(
-            "  %c{} = insertvalue {chain} %c{k}, i32 %gid, 1, {k}\n",
-            k + 1
-        );
+        text += &format!("  %c{} = insertvalue {chain} %c{k}, i32 %gid, 1\n", k + 1);
     }
     text += &format!("  %n = extractvalue {chain} %c{LINKS}, 2\n{STORE}}}\n\n");
     let deep = nested(9);
@@ -255,35 +247,44 @@ fn each_aggregate_refusal_names_its_structure() {
     let bitcode = assembled();
     let m3 = "moltenvk-m3";
     let access = |cause: &str| refusal(LowerFamily::Access, &format!("Access({cause})"));
-    let arith = |cause: &str| refusal(LowerFamily::Arith, &format!("Arith({cause})"));
     let work = format!("{:?}", Error::LimitExceeded(Limit::WorkUnits));
     let failed = judge(
         &bitcode,
         vec![
-            ("k_phi_null", m3, access("PointerJoin")),
-            ("k_phi_device_null", m3, "compiled".to_owned()),
-            ("k_phi_ptr_vector", m3, access("PointerInAggregate")),
             ("k_chain", m3, work),
-            ("k_phi_deep", m3, arith("AggregateSize")),
-            ("k_phi_count", m3, arith("AggregateSize")),
-            ("k_phi_leaves", m3, arith("AggregateSize")),
             ("k_accel_handle", "amd-780m-radv", access("HandleClass")),
         ],
     );
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// A phi of an aggregate holding no pointer past the bounds is refused as `AggregateSize`.
+/// A phi of an aggregate that holds a pointer is held a member at a time: only what is read counts.
 #[test]
-fn a_plain_aggregate_past_the_bounds_names_its_size() {
+fn a_phi_of_an_aggregate_that_holds_a_pointer_is_one_of_the_member_read() {
+    let compiled = |entry| (entry, "moltenvk-m3", "compiled".to_owned());
+    let failed = judge(
+        &assembled(),
+        vec![
+            compiled("k_phi_null"),
+            compiled("k_phi_device_null"),
+            compiled("k_phi_ptr_vector"),
+            compiled("k_phi_deep"),
+            compiled("k_phi_count"),
+            compiled("k_phi_leaves"),
+        ],
+    );
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A phi of an aggregate holding no pointer past the bounds is one of each member read.
+#[test]
+fn a_plain_aggregate_past_the_bounds_is_read_by_its_members() {
     let bitcode = assembled();
-    let size = refusal(LowerFamily::Arith, "Arith(AggregateSize)");
     let failed = judge(
         &bitcode,
-        vec![
-            ("k_plain_wide", "moltenvk-m3", size.clone()),
-            ("k_plain_deep", "moltenvk-m3", size),
-        ],
+        ["k_plain_wide", "k_plain_deep"]
+            .map(|entry| (entry, "moltenvk-m3", "compiled".to_owned()))
+            .to_vec(),
     );
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

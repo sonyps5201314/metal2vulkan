@@ -12,6 +12,13 @@
 //!   function, whose pass waits for the fence.
 //! - `one-place-of-a-heap-behind-barriers`: two buffers and a texture by turns within one compute
 //!   encoder, a memory barrier of a scope or of the resources between each two dispatches.
+//! - `one-place-of-a-heap-behind-a-target-over-a-buffer`: a target over a buffer of the heap, its
+//!   rows further apart than its texels ask, drawn or written by a blit, and behind it each of the
+//!   six at the same place, in one command buffer; the next one reads the last.
+//! - `a-texture-read-on-as-another-is-made-over-its-place`: a kernel reads a texture into a buffer,
+//!   and once more behind the making of a second texture over the same place, with nothing set
+//!   between the two dispatches, or the buffer's offset, a constant's bytes or another buffer. The
+//!   first's texels hold: nothing uses the second.
 //!
 //! A resource's texels or bytes are all written before one is read, as Metal asks where another
 //! resource was last in its place.
@@ -32,8 +39,8 @@ use crate::case::{Abort, Handle};
 use crate::compute_pass::{ComputeStep, Dispatching, PassResource, SCOPE_BUFFERS, SCOPE_TEXTURES};
 use crate::heap_query::HeapSpec;
 use crate::render::{
-    ColorState, Dispatch, Fenced, PassColor, PassDepth, Queued, RenderStep, RenderWork, ScissorBox,
-    TargetSpec,
+    ColorState, Dispatch, Fenced, OverBuffer, PassColor, PassDepth, Queued, RenderStep, RenderWork,
+    ScissorBox, TargetSpec,
 };
 use crate::scene::{draw, Bench, Scene};
 use crate::texture_query::Storage;
@@ -58,12 +65,22 @@ pub fn all() -> Vec<Scene> {
         }),
         Scene::new("one-place-of-a-heap-drawn-in-turn", drawn),
         Scene::new("one-place-of-a-heap-behind-barriers", barriers),
+        Scene::new(
+            "one-place-of-a-heap-behind-a-target-over-a-buffer",
+            behind_a_buffer,
+        ),
+        Scene::new(
+            "a-texture-read-on-as-another-is-made-over-its-place",
+            read_on,
+        ),
     ]
 }
 
 const HEAP: u64 = 1 << 20;
 /// Where in the heap every resource lies, a multiple of every size Metal aligns one to.
 const PLACE: u64 = 1 << 18;
+/// From one row to the next of a target over a buffer.
+const APART: u64 = 512;
 const DEPTH: PixelFormat = PixelFormat::Depth32Float;
 const WORDS: u32 = SIZE[0] * SIZE[1];
 
@@ -130,7 +147,13 @@ impl Held {
         seed: u32,
     ) -> Result<(Vec<RenderWork>, Handle), Abort> {
         let into = b.zeroed(LENGTH)?;
-        let copied = match self.of {
+        let written = self.written(b, fence, seed)?;
+        Ok((vec![written, fence.around(self.copied(into))], into))
+    }
+
+    /// A blit of what it holds into the buffer `into`.
+    fn copied(&self, into: Handle) -> RenderWork {
+        match self.of {
             Use::Words | Use::Copied => RenderWork::CopyBuffer {
                 from: self.resource,
                 from_offset: 0,
@@ -139,9 +162,7 @@ impl Held {
                 length: LENGTH as u64,
             },
             _ => read(self.resource, into),
-        };
-        let written = self.written(b, fence, seed)?;
-        Ok((vec![written, fence.around(copied)], into))
+        }
     }
 
     fn written(
@@ -324,6 +345,32 @@ fn by_turns(b: &mut Bench<'_>, between: Between) {
     }
 }
 
+fn behind_a_buffer(b: &mut Bench<'_>) {
+    for (first_name, first) in [("drawn", Use::Color), ("uploaded", Use::Uploaded)] {
+        for (then_name, then) in Use::EVERY {
+            b.row(&format!("{first_name}/{then_name}"), |b| {
+                let heap = untracked(b)?;
+                let mut fence = InOrder::new(b)?;
+                let under = b.heap_buffer(heap, PLACE, APART * u64::from(SIZE[1]))?;
+                let over = OverBuffer::new(under, 0, APART, u64::from(ROW));
+                let first = Held {
+                    of: first,
+                    resource: b.target(&TargetSpec::read(FORMAT, SIZE).over_buffer(over))?,
+                };
+                let then = Held::new(b, heap, then)?;
+                let written = vec![
+                    first.written(b, &mut fence, 4)?,
+                    then.written(b, &mut fence, 13)?,
+                ];
+                let into = b.zeroed(LENGTH)?;
+                let read = fence.around(then.copied(into));
+                run(b, vec![written, vec![read]], Between::CommandBuffers)?;
+                then.shows(b, "the-last", into)
+            });
+        }
+    }
+}
+
 fn drawn(b: &mut Bench<'_>) {
     for (name, between) in [
         ("one-command-buffer", Between::Encoders),
@@ -462,5 +509,78 @@ fn barriers(b: &mut Bench<'_>) {
                 Ok(())
             });
         }
+    }
+}
+
+fn read_on(b: &mut Bench<'_>) {
+    const FIXTURE: &str = "harness/workloads";
+    // Whole numbers of a format that keeps every one.
+    const LONG: usize = (16 * WORDS) as usize;
+    for since in ["nothing", "an-offset", "bytes", "another-buffer"] {
+        b.row(&format!("{since}-set-since"), |b| {
+            let heap = untracked(b)?;
+            let (writes, reads) = (
+                b.kernel(FIXTURE, "texels_in")?,
+                b.kernel(FIXTURE, "texels_out")?,
+            );
+            let own = TargetSpec::read(PixelFormat::RGBA32Float, SIZE).written();
+            let spec = own.placed(heap, PLACE);
+            let first = b.target(&spec)?;
+            // One of its own memory, until the pass makes the second.
+            let second = b.target(&own)?;
+            let contents: Vec<f32> = (1..=4 * WORDS).map(|at| at as f32).collect();
+            let contents = b.floats(&contents)?;
+            let (into, other) = (b.zeroed(2 * LONG)?, b.zeroed(2 * LONG)?);
+            let width = || ComputeStep::Bytes {
+                bytes: SIZE[0].to_le_bytes().to_vec(),
+                index: 1,
+            };
+            let to = |buffer| ComputeStep::Buffer {
+                buffer,
+                offset: 0,
+                index: 0,
+            };
+            let runs = || ComputeStep::DispatchThreads {
+                grid: [SIZE[0], SIZE[1], 1],
+                threads: [4, 2, 1],
+            };
+            let of = |pipeline, buffer| {
+                [
+                    ComputeStep::Pipeline(pipeline),
+                    ComputeStep::Texture {
+                        texture: first,
+                        index: 0,
+                    },
+                    to(buffer),
+                    width(),
+                    runs(),
+                ]
+            };
+            let mut steps = Vec::from(of(writes, contents));
+            steps.push(ComputeStep::BarrierResources {
+                resources: vec![PassResource::Texture(first)],
+            });
+            steps.extend(of(reads, into));
+            steps.push(ComputeStep::NewTexture {
+                spec: Box::new(spec),
+                texture: second,
+            });
+            steps.extend(match since {
+                "an-offset" => Some(ComputeStep::BufferOffset {
+                    offset: LONG as u64,
+                    index: 0,
+                }),
+                "bytes" => Some(width()),
+                "another-buffer" => Some(to(other)),
+                _ => None,
+            });
+            steps.push(runs());
+            b.compute(&steps)?;
+            for (name, buffer) in [("into", into), ("another", other)] {
+                let texels = b.read(buffer, 2 * LONG)?;
+                b.shows(name, texels, Element::F32, 16 * SIZE[0]);
+            }
+            Ok(())
+        });
     }
 }

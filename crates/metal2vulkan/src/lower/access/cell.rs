@@ -9,7 +9,8 @@
 //!   buffer table) or a handle index (the null handle is 0);
 //! - two `u32` words ([`Encoding::Pair`]): a narrow fat pointer `(root, offset)` (root 0 is null);
 //! - an argument buffer's texture or sampler ([`Encoding::Heap`]): its heap handle, a `u32` for a
-//!   texture and the two words of its resource ID for a sampler. A slot's handle or a constexpr
+//!   texture and the two words of its resource ID for a sampler, and for a texture the function
+//!   stores as data somewhere (`AccessPlan::kept_cells`). A slot's handle or a constexpr
 //!   sampler stored where such loads read it is made a heap handle there, as a merge makes it one
 //!   (`access::handle`).
 //!
@@ -40,9 +41,9 @@
 //!
 //! **Unread slots**. A store whose slot group holds no load needs no encoding: no load reads the
 //! slot, through any copy of it either, and nothing else reaches a forwarding cell's pointer
-//! bytes. An alloca whose address escapes (into memory, a call, an integer or an aggregate) is
-//! open, as is one whose pointer slot a data access or a copy other than a slot copy meets, unless
-//! it is a pool, which holds arena pointers alone, each of which a cell encodes
+//! bytes. An alloca whose address escapes (into memory, a call or an aggregate) is open, as is one
+//! whose pointer slot a data access or a copy other than a slot copy meets, unless it is a pool, whose
+//! thread pointers are arena pointers, each of which a cell encodes, and whose others are data
 //! (`memory::provenance::cells`). A heap texture or sampler handle, or a pointer no cell encodes
 //! (the constants below), stored there writes nothing.
 //!
@@ -50,12 +51,13 @@
 //! pointer loads read the bytes. The bytes of a texture or sampler handle are its resource ID,
 //! which the frontend's own copies of an argument buffer's members move as integers or by
 //! `memcpy`, and which a load reads there (`access::handle`). A store of a slot's handle, of a
-//! constexpr sampler or of an argument buffer's sampler writes that ID ([`data_store`]).
+//! null one, of a constexpr sampler or of an argument buffer's handle writes that ID
+//! ([`data_store`]).
 //!
 //! Not implemented (`Unsupported{Lowering(Access), NotImplemented}`), where a load reads the slot:
 //! a constant pointer that is neither null, a constexpr sampler's address, a threadgroup global's nor
-//! a constant table's; a store whose slot group's loads read two encodings; a store of an argument
-//! buffer's texture beside data; and atomic cell accesses.
+//! a constant table's; a store whose slot group's loads read two encodings; a store beside data of
+//! an argument buffer's texture whose ID is not held (`access::handle`); and atomic cell accesses.
 
 use std::collections::BTreeMap;
 
@@ -278,7 +280,16 @@ pub(super) fn id_access(
     ptr: Value,
     align: Option<Align>,
 ) -> Result<LocalAccess, Error> {
-    slot(cx, ptr, Encoding::Heap(HandleClass::Sampler), align)
+    slot(cx, ptr, ID, align)
+}
+
+/// The encoding of a handle held as its resource ID: a sampler's, and a texture's in the groups of
+/// `AccessPlan::kept_cells`.
+const ID: Encoding = Encoding::Heap(HandleClass::Sampler);
+
+/// Whether the slot group of cell access `at` holds textures as their resource IDs.
+fn kept(cx: &SelectCx<'_>, at: InstId) -> bool {
+    (cx.memory.cells.group(at)).is_some_and(|group| cx.families.access.kept_cells.contains(&group))
 }
 
 /// The private-arena access of the slot `ptr` addresses.
@@ -439,7 +450,7 @@ fn agree(
         return Ok(own);
     };
     let (enc, value) = own;
-    if let (Some(class), CellValue::Value(v)) = (reads.heap(), value) {
+    if let (Some(class), Some(v)) = (reads.heap(), cx.values.id(val)) {
         if cx.families.access.heap_sides.contains_key(&v) {
             return Ok((Encoding::Heap(class), CellValue::Side(v)));
         }
@@ -460,8 +471,10 @@ pub fn select(
     cx: &mut SelectCx<'_>,
     at: InstId,
     inst: &Inst,
+    m: &mut Meter,
 ) -> Result<Option<CellStrategy>, Error> {
-    if cx.families.access.cell_bits.contains(&at) {
+    let access = &cx.families.access;
+    if access.cell_bits.contains(&at) || access.handle_bits.contains(&at) {
         return Ok(Some(CellStrategy::Bits));
     }
     if let InstKind::Cast {
@@ -500,6 +513,7 @@ pub fn select(
             let Some(enc) = encoding(cx, read)? else {
                 return Ok(None);
             };
+            let enc = if kept(cx, at) { ID } else { enc };
             CellStrategy::Load(CellAccess {
                 access: slot(cx, *ptr, enc, *align)?,
                 value: None,
@@ -538,6 +552,8 @@ pub fn select(
                 Ok((Encoding::Heap(_), _)) | Err(Error::Unsupported(_))
                     if group_reads(cx, at)?.is_none() =>
                 {
+                    m.charge(tree_bytes(1, std::mem::size_of::<InstId>()))?;
+                    cx.families.access.unread_stores.insert(at);
                     return Ok(Some(CellStrategy::Unread));
                 }
                 // A constant table's address beside loaded pointers is a guest address like them.
@@ -549,6 +565,11 @@ pub fn select(
                 own => own?,
             };
             let (enc, value) = agree(cx, at, val, own)?;
+            let (enc, value) = match (enc, value) {
+                (Encoding::Heap(_), CellValue::Side(v)) if kept(cx, at) => (ID, CellValue::Id(v)),
+                (Encoding::Heap(_), value) if kept(cx, at) => (ID, value),
+                own => own,
+            };
             let zeroed = enc == Encoding::Word && pooled(cx, *ptr);
             let enc = if zeroed { Encoding::Pair } else { enc };
             CellStrategy::Store(CellAccess {
@@ -563,8 +584,8 @@ pub fn select(
 }
 
 /// Select a plain store of a texture or sampler handle into private memory that holds data (module
-/// doc, **Handles beside data**): the handle's resource ID. `None` for any other store, and for an
-/// argument buffer's texture, whose handle no longer has its ID.
+/// doc, **Handles beside data**): the handle's resource ID, or nothing where nothing reads the
+/// bytes. `None` for any other store.
 fn data_store(
     cx: &mut SelectCx<'_>,
     at: InstId,
@@ -583,9 +604,22 @@ fn data_store(
     if local::home_of(cx, *ptr) != Some(Home::Arena(Arena::Private)) {
         return Ok(None);
     }
+    let Some(val) = &handles::stored_handle(cx.entry, cx.memory, cx.body, *val).or(match val {
+        Value::Const(_) => Some(*val),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
     let access = &cx.families.access;
+    if access.unread_stores.contains(&at) {
+        return Ok(Some(CellStrategy::Unread));
+    }
     let value = match cx.values.id(*val) {
-        Some(v) if access.data_handles.contains(&at) => CellValue::Id(v),
+        Some(v) if access.data_handles.contains(&at) => match access.heap_sides.contains_key(&v) {
+            true => CellValue::Id(v),
+            // An argument buffer's texture held as its ID.
+            false => CellValue::Value(v),
+        },
         _ if handles::heap_handle(cx.memory, *val) == Some(HandleClass::Sampler) => {
             CellValue::Value(operand(cx, *val)?)
         }

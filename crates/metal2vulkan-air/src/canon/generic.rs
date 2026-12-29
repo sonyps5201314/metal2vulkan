@@ -154,26 +154,6 @@ impl Cx<'_> {
         self.ty(v).is_some_and(|t| self.generic(t))
     }
 
-    /// Whether `ty` holds a generic pointer below an aggregate or vector level.
-    fn holds_generic(&self, ty: TypeId, depth: u32) -> Result<bool, Error> {
-        if depth > DEPTH {
-            return Err(refused(GenericPointer::Aggregate));
-        }
-        Ok(match self.parts.types.get(ty) {
-            Some(Type::Vector { elem, .. } | Type::Array { elem, .. }) => {
-                self.generic(*elem) || self.holds_generic(*elem, depth + 1)?
-            }
-            Some(Type::Struct { fields, .. }) => {
-                let mut any = false;
-                for &f in fields.iter() {
-                    any |= self.generic(f) || self.holds_generic(f, depth + 1)?;
-                }
-                any
-            }
-            _ => false,
-        })
-    }
-
     /// The space a generic constant brings in, and whether it is null.
     fn constant(&self, c: ConstId, depth: u32) -> Result<(Space, bool), Error> {
         if depth > DEPTH {
@@ -324,15 +304,16 @@ fn planned(
     scoped(m, |m, held| plan(&cx, m, held))
 }
 
-/// `body` with every generic pointer a pointer of its group's space (module docs), and whether a
-/// query folded (SCCP then folds what it decides). `func` is the entry whose body it is.
+/// `body` with every generic pointer a pointer of its group's space (module docs), where it holds one,
+/// and then whether a query folded (SCCP then folds what it decides). `func` is the entry whose body it
+/// is.
 pub(super) fn resolve(
     body: Body,
     parts: &mut ModuleParts,
     func: FuncId,
     name: &DiagName,
     m: &mut Meter,
-) -> Result<(Body, bool), Error> {
+) -> Result<(Body, Option<bool>), Error> {
     let params = entry_params(parts, func)?.to_vec();
     let mut apart = false;
     let (body, planned) = match planned((name, &body, &params), parts, m) {
@@ -356,13 +337,13 @@ pub(super) fn resolve(
         other => (body, other?),
     };
     let Some(plan) = planned else {
-        return Ok((body, false));
+        return Ok((body, None));
     };
     let edited = scoped(m, |m, held| {
         rewrite(&body, parts, (name, &params), &plan, m, held)
     })?;
     body.release(m);
-    Ok((edited, plan.folds || apart))
+    Ok((edited, Some(plan.folds || apart)))
 }
 
 /// The atomic through a generic pointer, its first operand, that `kind` is, with its declaration.

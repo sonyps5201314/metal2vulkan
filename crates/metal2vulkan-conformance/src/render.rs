@@ -2432,9 +2432,6 @@ pub enum RenderStep {
         after: RenderStages,
         before: RenderStages,
     } => "memoryBarrierWithResources",
-    /// `textureBarrier`, deprecated: what the draws before it wrote to the pass's own textures is
-    /// there for the fragment functions of the draws after it.
-    TextureBarrier => "textureBarrier",
     /// `setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:`, private: a texture and a
     /// sampler bound by one call.
     FragmentTextureSampled {
@@ -2642,6 +2639,28 @@ pub enum RenderStep {
         length: u32,
         index: u32,
     } => "setObjectThreadgroupMemoryLength",
+    /// `drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:`.
+    DrawObjectThreads {
+        threads: [u32; 3],
+        object: [u32; 3],
+        mesh: [u32; 3],
+    } => "drawMeshThreads",
+    /// `drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:
+    /// threadsPerMeshThreadgroup:`.
+    DrawObjectThreadgroupsIndirect {
+        buffer: Handle,
+        offset: u64,
+        object: [u32; 3],
+        mesh: [u32; 3],
+    } => "drawMeshThreadgroupsWithIndirectBuffer",
+    /// `setObjectBytes:length:atIndex:`.
+    ObjectBytes { bytes: Vec<u8>, index: u32 } => "setObjectBytes",
+    /// `setMeshBytes:length:atIndex:`.
+    MeshBytes { bytes: Vec<u8>, index: u32 } => "setMeshBytes",
+    /// `setObjectBufferOffset:atIndex:`.
+    ObjectBufferOffset { offset: u64, index: u32 } => "setObjectBufferOffset",
+    /// `setMeshBufferOffset:atIndex:`.
+    MeshBufferOffset { offset: u64, index: u32 } => "setMeshBufferOffset",
     /// `setObjectBuffer:offset:atIndex:`.
     ObjectBuffer {
         buffer: Handle,
@@ -2800,6 +2819,12 @@ pub struct RenderPass {
     pub tiles: Option<Tiles>,
     /// `rasterizationRateMap`.
     pub rate_map: Option<Handle>,
+    /// Where the steps are those of the children of an `MTLParallelRenderCommandEncoder`: how many
+    /// each child has, in the order the children are made. Empty for a pass of one encoder.
+    ///
+    /// Metal's side encodes the last child first. The runtime has no such encoder and its consumer
+    /// joins the children, so its side runs the steps in order; each child sets all its draws need.
+    pub children: Vec<usize>,
 }
 
 /// What a pass states of its tiles.
@@ -2831,6 +2856,7 @@ impl RenderPass {
             color_mapping: false,
             tiles: None,
             rate_map: None,
+            children: Vec::new(),
         }
     }
 
@@ -2854,6 +2880,14 @@ impl RenderPass {
     #[must_use]
     pub fn mapping_colors(mut self) -> Self {
         self.color_mapping = true;
+        self
+    }
+
+    /// The pass of the children of a parallel encoder, each with its steps ([`RenderPass::children`]).
+    #[must_use]
+    pub fn drawing_in_children(mut self, children: Vec<Vec<RenderStep>>) -> Self {
+        self.children = children.iter().map(Vec::len).collect();
+        self.steps = children.into_iter().flatten().collect();
         self
     }
 
@@ -2919,6 +2953,27 @@ impl RenderPass {
         self
     }
 
+    /// Whether the depth and the stencil are both resolved and one of them alone is stored, by the
+    /// actions the pass states or its encoder sets last.
+    fn stores_one_resolved_aspect(&self) -> bool {
+        let [mut depth, mut stencil] = [
+            self.depth.map(|depth| depth.store),
+            self.stencil.map(|stencil| stencil.store),
+        ];
+        for step in &self.steps {
+            match step {
+                RenderStep::DepthStoreAction(late) => depth = Some(*late),
+                RenderStep::StencilStoreAction(late) => stencil = Some(*late),
+                _ => {}
+            }
+        }
+        use StoreAction::{MultisampleResolve as Resolve, StoreAndMultisampleResolve as Both};
+        matches!(
+            (depth, stencil),
+            (Some(Resolve), Some(Both)) | (Some(Both), Some(Resolve))
+        )
+    }
+
     /// The words a case's input fingerprint covers: every attachment's actions and clear color,
     /// the depth, stencil and visibility attachments **where the pass has them**, and the shape of
     /// every step. A pipeline or a buffer a step names is fingerprinted by the case through the
@@ -2926,7 +2981,18 @@ impl RenderPass {
     ///
     /// A pass that attaches no depth, no stencil and no visibility buffer writes none of those
     /// three, so a color-only pass fingerprints to the bytes it always has.
+    ///
+    /// # Panics
+    ///
+    /// Where the pass resolves its depth and its stencil and stores one of them alone. Metal's
+    /// validation calls that mix of `MTLStoreActionMultisampleResolve` and
+    /// `MTLStoreActionStoreAndMultisampleResolve` not allowed, so without it Metal's answer is no
+    /// oracle: an Apple M3 Max leaves NaNs in such a depth.
     pub fn words(&self) -> Vec<u8> {
+        assert!(
+            !self.stores_one_resolved_aspect(),
+            "a pass resolves its depth and its stencil and stores one alone, which Metal does not allow"
+        );
         let mut bytes = Vec::new();
         for color in &self.colors {
             bytes.extend(color.words());
@@ -3001,6 +3067,12 @@ impl RenderPass {
         }
         if self.rate_map.is_some() {
             bytes.extend(b"rasterizationRateMap");
+        }
+        if !self.children.is_empty() {
+            bytes.extend(b"parallelRenderCommandEncoder");
+            for &steps in &self.children {
+                bytes.extend((steps as u32).to_le_bytes());
+            }
         }
         bytes
     }
@@ -3079,11 +3151,11 @@ impl ReadAt {
     }
 }
 
-/// One blit encoder: the fence it waits for ahead of its commands, the commands in their order, and
+/// One blit encoder: the fences it waits for ahead of its commands, the commands in their order, and
 /// the fence it updates behind them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlitPass {
-    pub waits: Option<Handle>,
+    pub waits: Vec<Handle>,
     pub steps: Vec<BlitStep>,
     pub updates: Option<Handle>,
 }
@@ -3092,7 +3164,7 @@ impl BlitPass {
     /// The encoder of `steps` beside no fence.
     pub const fn new(steps: Vec<BlitStep>) -> Self {
         Self {
-            waits: None,
+            waits: Vec::new(),
             steps,
             updates: None,
         }
@@ -3100,10 +3172,7 @@ impl BlitPass {
 
     /// The words a case's input fingerprint covers.
     pub fn words(&self) -> Vec<u8> {
-        let mut words = vec![
-            u8::from(self.waits.is_some()),
-            u8::from(self.updates.is_some()),
-        ];
+        let mut words = vec![self.waits.len() as u8, u8::from(self.updates.is_some())];
         for step in &self.steps {
             words.extend(step.words());
         }
@@ -3672,6 +3741,33 @@ pub enum RenderWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass that resolves its depth and its stencil stores both or neither, by the actions it
+    /// states and by the ones its encoder sets late.
+    #[test]
+    fn a_pass_stores_both_aspects_it_resolves_or_neither() {
+        use StoreAction::{MultisampleResolve as Resolve, StoreAndMultisampleResolve as Both};
+        let pass = |depth, stencil, steps| {
+            RenderPass::clearing(Vec::new())
+                .with_depth(PassDepth::cleared(Handle(0), 1.0).stored(depth))
+                .with_stencil(PassStencil::cleared(Handle(0), 0).stored(stencil))
+                .drawing(steps)
+        };
+        let late = || vec![RenderStep::StencilStoreAction(Both)];
+        for (depth, stencil, steps, mixed) in [
+            (Resolve, Resolve, Vec::new(), false),
+            (Both, Both, Vec::new(), false),
+            (Both, StoreAction::DontCare, Vec::new(), false),
+            (StoreAction::Store, Resolve, Vec::new(), false),
+            (Resolve, Both, Vec::new(), true),
+            (Both, Resolve, Vec::new(), true),
+            (Both, StoreAction::Unknown, late(), false),
+            (Resolve, StoreAction::Unknown, late(), true),
+        ] {
+            let pass = pass(depth, stencil, steps);
+            assert_eq!(pass.stores_one_resolved_aspect(), mixed, "{pass:?}");
+        }
+    }
 
     /// A texture read at Metal's own `MTLBlitOptionNone` fingerprints to **nothing** for its
     /// plane, so every recording taken before [`RenderWork::ReadTexture`] grew the field still

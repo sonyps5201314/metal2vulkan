@@ -161,7 +161,8 @@ impl CommandQueue {
             if live.count < self.inner.max {
                 break;
             }
-            if crate::complete::inside_one_of(&self.inner) {
+            if crate::complete::inside_one_of(&self.inner) || crate::device::on_submit_thread(core)
+            {
                 return Err(Error::Refused(Refusal::WaitOnOwnThread));
             }
             if !std::mem::replace(&mut waits, true) {
@@ -299,6 +300,18 @@ impl QueueInner {
     pub(crate) fn wake_waiters(&self) {
         drop(lock(&self.live));
         self.room.notify_all();
+    }
+
+    /// A command buffer the program never sees, for what the runtime records of one of the queue's
+    /// behind its commit (`crate::later`), with no timestamps of its own. It takes a place of the
+    /// queue's without waiting for one, and gives it back as any does.
+    pub(crate) fn aside(self: &Arc<Self>, core: &Arc<Core>) -> CommandBuffer {
+        let mut live = lock(&self.live);
+        live.count += 1;
+        let record = (live.records.pop()).map_or_else(Box::default, |record| record.0);
+        drop(live);
+        self.counters.rise(Gauge::CommandBuffers);
+        CommandBuffer::aside(Arc::clone(self), Device::aside(core), record)
     }
 
     /// A command buffer of the queue retired, or was dropped uncommitted: its place goes back,

@@ -7,10 +7,11 @@
 //! the pointer the caller calls through is an `extractvalue` of that chain. Devirtualization
 //! ([`super::devirt`]) carries such a pointer as a word or a table's resource id, which no struct
 //! holds. So before each of its rounds, [`read`] reads every scalar, vector and pointer member of a
-//! struct or array that holds a pointer as the value it is:
+//! struct or array that holds a pointer, and every struct or array in it that holds none, as the value
+//! it is:
 //!
 //! - of an `insertvalue`, the value inserted at the member, or the member of the value it was
-//!   inserted into;
+//!   inserted into; where it is inserted into the member, an `insertvalue` into that member;
 //! - of a constant, the constant's member;
 //! - of a `phi`, `select` or `freeze` of structs, a `phi`, `select` or `freeze` of their members,
 //!   made beside it, one per member read. A `phi` whose members are all one value is that value,
@@ -26,13 +27,16 @@
 //! The struct values nothing reads after that are removed, so the pointers they held have no use
 //! but their own. A body whose structs hold no pointer devirtualization may carry ([`concerned`]) is
 //! left as it is, as is one with a member read of a struct that has no such form.
+//!
+//! A struct that lowering cannot hold as one value ([`oversized`]) is read as one that holds a pointer
+//! is: a function that returns three hundred numbers in a struct returns them as one value.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, FunctionTable};
-use crate::ir::{BlockId, Body, Call, Callee, Const, ConstExpr, Constant, FastMath, Idx};
+use crate::ir::{BlockId, Body, Call, Callee, CastOp, Const, ConstExpr, Constant, FastMath, Idx};
 use crate::ir::{Inst, InstId, InstKind, ModuleParts, Type, TypeId, TypeTable, Value};
 
 use super::devirt::{self, TableParam};
@@ -71,6 +75,8 @@ enum MadeKind {
         fmf: FastMath,
     },
     Freeze(Source),
+    /// The member with a value inserted into it at these indices.
+    Insert(Source, Value, Box<[u32]>),
     /// The member at these indices of the struct value it follows.
     Extract(Box<[u32]>),
     /// Not computed yet.
@@ -129,6 +135,61 @@ pub(super) fn read_all(
         }
         None => body,
     })
+}
+
+/// [`read_all`], where `body` chooses between struct values that hold a pointer: a function that
+/// returns one of two structs of textures leaves a `select` or `phi` of them, and lowering follows a
+/// pointer through a choice of pointers. Where a pointer read out of a struct value is one side of a
+/// choice, or the body also stores a pointer or takes one as an integer: a function that takes such a
+/// struct by value and writes a texture of it through a reference stores an `extractvalue`, where
+/// lowering writes the texture itself, and writes it as a number wherever that texture is read. And
+/// where it reads a member of a struct too large for lowering to hold ([`oversized`]).
+pub(super) fn chosen(
+    body: Body,
+    parts: &mut ModuleParts,
+    params: &[TypeId],
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    let pointer = |v: &Value| {
+        let Value::Inst(id) = v else { return None };
+        let inst = body.insts.get(*id)?;
+        matches!(parts.types.get(inst.ty), Some(Type::Ptr { .. })).then_some(inst)
+    };
+    let member =
+        |v: &Value| pointer(v).is_some_and(|i| matches!(i.kind, InstKind::ExtractValue { .. }));
+    let choice = |i: &Inst| holds_pointer(&parts.types, i.ty);
+    // The struct read last, which is no large one: the members of one are read one after another.
+    let mut held = None;
+    let (mut read, mut moved, mut any) = (false, false, false);
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        match &inst.kind {
+            InstKind::Select { t, f, .. } => any |= choice(inst) || member(t) || member(f),
+            InstKind::Phi { incoming, .. } => {
+                any |= choice(inst) || incoming.iter().any(|(v, _)| member(v));
+            }
+            InstKind::ExtractValue { agg, .. } => {
+                read |= member(&Value::Inst(id));
+                let ty = body.value_ty(&parts.consts, params, *agg);
+                any |= ty != std::mem::replace(&mut held, ty)
+                    && ty.is_some_and(|ty| oversized(&parts.types, ty));
+            }
+            InstKind::Store { val: v, .. }
+            | InstKind::Cast {
+                op: CastOp::PtrToInt,
+                v,
+            } => moved |= pointer(v).is_some(),
+            _ => {}
+        }
+        any |= read && moved;
+        if any {
+            break;
+        }
+    }
+    match any {
+        true => read_all(body, parts, params, m),
+        false => Ok(body),
+    }
 }
 
 /// The pointers of a body's own uses and structs, as [`concerned`] reads them.
@@ -283,9 +344,12 @@ fn holds_address(parts: &ModuleParts, v: Value, m: &mut Meter) -> Result<bool, E
         Some(Const::Aggregate(_) | Const::Expr(ConstExpr::Cast { .. })) => {}
         _ => return Ok(false),
     }
-    let mut stack = vec![c];
+    let (mut stack, mut met) = (vec![c], BTreeSet::new());
     while let Some(c) = stack.pop() {
         m.tick(1)?;
+        if !met.insert(c) {
+            continue;
+        }
         match parts.consts.get(c).map(|k| &k.value) {
             Some(Const::FuncAddr(_)) => return Ok(true),
             Some(Const::Aggregate(of)) => stack.extend(of.iter().copied()),
@@ -339,6 +403,22 @@ fn holds_pointer(types: &TypeTable, ty: TypeId) -> bool {
     types.holds_pointer(ty) && is_struct(types, ty)
 }
 
+/// The most scalars, a vector's lanes counted singly, and the deepest nesting of a struct or array
+/// that lowering holds as one value (`lower::arith::legal`'s bounds).
+const HELD_SCALARS: u32 = 256;
+const HELD_DEPTH: u16 = 8;
+
+/// Whether `ty` is a struct or array that lowering holds as no one value, for its size.
+fn oversized(types: &TypeTable, ty: TypeId) -> bool {
+    let (scalars, levels) = types.scalars(ty);
+    is_struct(types, ty) && (scalars > HELD_SCALARS || levels > HELD_DEPTH)
+}
+
+/// Whether a struct value of type `ty` is read by its members.
+fn is_split(types: &TypeTable, ty: TypeId) -> bool {
+    holds_pointer(types, ty) || oversized(types, ty)
+}
+
 fn is_struct(types: &TypeTable, ty: TypeId) -> bool {
     matches!(
         types.get(ty),
@@ -380,12 +460,13 @@ fn plan(
             }
             _ => continue,
         };
-        if is_struct(&parts.types, inst.ty) {
+        // A struct that is split is read by its members' reads.
+        if is_split(&parts.types, inst.ty) {
             continue;
         }
         let ty = (body.value_ty(&parts.consts, params, *agg))
             .ok_or_else(|| invariant("a struct value out of range"))?;
-        if holds_pointer(&parts.types, ty) {
+        if is_split(&parts.types, ty) {
             charge::<(InstId, Value, Box<[u32]>, TypeId)>(1, m, held)?;
             reads.push((i, *agg, indices.clone(), inst.ty));
         }
@@ -436,6 +517,17 @@ fn plan(
                     Some(s) => MadeKind::Freeze(s),
                     None => return Ok(None),
                 },
+                InstKind::InsertValue { agg, val, indices } => {
+                    let Some(rest) = indices.strip_prefix(&*path) else {
+                        return Err(invariant("an insertion beside the member read"));
+                    };
+                    charge::<u32>(rest.len(), m, held)?;
+                    let (val, rest) = (*val, rest.into());
+                    match of(*agg, m, held)? {
+                        Some(s) => MadeKind::Insert(s, val, rest),
+                        None => return Ok(None),
+                    }
+                }
                 _ => MadeKind::Extract(path),
             };
             if let Some(made) = p.made.get_mut(k) {
@@ -531,8 +623,8 @@ impl Plan {
         Ok(())
     }
 
-    /// The member of `v` at `path`, of type `ty`, a scalar, vector or pointer. A struct value an
-    /// instruction is made for goes to `work`.
+    /// The member of `v` at `path`, of type `ty`, a scalar, vector or pointer, or a struct that holds
+    /// no pointer. A struct value an instruction is made for goes to `work`.
     fn member(
         &mut self,
         body: &Body,
@@ -561,7 +653,9 @@ impl Plan {
                 .get(i)
                 .ok_or_else(|| invariant("a struct value out of range"))?;
             match &inst.kind {
-                InstKind::InsertValue { agg, val, indices } => {
+                InstKind::InsertValue { agg, val, indices }
+                    if path.starts_with(indices) || !indices.starts_with(&path) =>
+                {
                     match path.strip_prefix(&**indices) {
                         Some([]) => return Ok(Some(Source::Old(*val))),
                         Some(rest) => {
@@ -597,7 +691,7 @@ impl Plan {
     }
 }
 
-/// Whether `kind`, of a struct type that holds a pointer, only carries struct values: nothing is
+/// Whether `kind`, of a struct type that is split, only carries struct values: nothing is
 /// lost when no value reads it.
 fn carries(kind: &InstKind) -> bool {
     matches!(
@@ -622,7 +716,7 @@ fn unread(
     let mut dead = filled(m, held, body.insts.len(), false)?;
     for (slot, inst) in dead.iter_mut().zip(body.insts.values()) {
         m.tick(1)?;
-        *slot = carries(&inst.kind) && is_struct(types, inst.ty);
+        *slot = carries(&inst.kind) && is_split(types, inst.ty);
     }
     // What an instruction made for a struct value reads is a value the old body holds, but for the
     // struct itself, which an `extractvalue` made beside it reads; that struct is no carrier.
@@ -714,6 +808,11 @@ fn rebuild(
                         fmf: *fmf,
                     },
                     MadeKind::Freeze(s) => InstKind::Freeze(read(*s, m)?),
+                    MadeKind::Insert(agg, val, indices) => InstKind::InsertValue {
+                        agg: read(*agg, m)?,
+                        val: read(Source::Old(*val), m)?,
+                        indices: indices.clone(),
+                    },
                     MadeKind::Extract(indices) => InstKind::ExtractValue {
                         agg: read(Source::Old(Value::Inst(i)), m)?,
                         indices: indices.clone(),

@@ -14,8 +14,10 @@
 //! A comparison of addresses the module decides (a global's address is not null, and no other
 //! global's) is its answer, and a `select` on a constant is the operand it picks. LLVM writes both
 //! as constant expressions where a function tests a pointer it is handed (`p ? *p : 0`) and a
-//! caller passes a program-scope constant's address. An expression of numbers is the number it makes
-//! ([`super::numbers`]). Every other record the typed model has no form for is a
+//! caller passes a program-scope constant's address. A comparison the module does not decide (the
+//! order of two objects' addresses) and a `select` on one stay expressions, which `canon` makes
+//! instructions. An expression of numbers is the number it makes ([`super::numbers`]). Every other
+//! record the typed model has no form for is a
 //! [`Const::Unmodeled`], which refuses the entries that read it and no other.
 
 use super::codes::*;
@@ -237,10 +239,18 @@ fn record(
             let v = signed_vbr(s.op(B, code, 0)?) as u64;
             splat(consts, types, ty, Const::Int(v & mask(u32::from(bits))), m)
         }
-        // LLVM writes an integer of more than 64 bits as WIDE_INTEGER and every other as INTEGER;
-        // the type table refuses the wider types (`Feature::Type`), so a WIDE_INTEGER here is of a
-        // type of at most 64 bits, which LLVM never writes.
-        CST_WIDE_INTEGER => Err(bad()),
+        // LLVM writes an integer of a type of more than 64 bits as WIDE_INTEGER, its 64-bit words
+        // up to the last that is not zero, and every other as INTEGER.
+        CST_WIDE_INTEGER => {
+            let Some(&Type::Wide(bits)) = types.get(types.scalar(ty)) else {
+                return Err(bad());
+            };
+            let mut words = Vec::new();
+            m.reserve_exact(&mut words, s.ops().len())?;
+            words.extend(s.ops().iter().map(|&op| signed_vbr(op) as u64));
+            let value = Const::wide(words, bits).ok_or_else(bad)?;
+            splat(consts, types, ty, value, m)
+        }
         CST_FLOAT => {
             let width = types.float_bits(ty).ok_or_else(bad)?;
             let v = s.op(B, code, 0)?;
@@ -657,7 +667,15 @@ fn build(
                     ty: *ty,
                     value: Const::Int(u64::from(same == equal)),
                 },
-                None => unmodeled(*ty, ConstantRecord::Compare)?,
+                // One of vectors stays without a form.
+                None if cx.types.lanes(*ty).is_some() => unmodeled(*ty, ConstantRecord::Compare)?,
+                None => Constant {
+                    ty: *ty,
+                    value: Const::Expr(ConstExpr::Compare {
+                        pred: *pred,
+                        ops: [get(ops[0])?, get(ops[1])?],
+                    }),
+                },
             }
         }
         Raw::Select { ty, ops: [c, t, f] } => {
@@ -670,8 +688,16 @@ fn build(
                 Some(false) => cx.consts.get(get(*f)?),
                 None => None,
             };
+            let on = cx.consts.get(get(*c)?).map(|c| &c.value);
+            let worked_out = matches!(on, Some(Const::Expr(_)));
             match picked.filter(|picked| picked.ty == *ty) {
                 Some(picked) => picked.clone(),
+                None if worked_out => Constant {
+                    ty: *ty,
+                    value: Const::Expr(ConstExpr::Select {
+                        ops: [get(*c)?, get(*t)?, get(*f)?],
+                    }),
+                },
                 None => unmodeled(*ty, ConstantRecord::Select)?,
             }
         }

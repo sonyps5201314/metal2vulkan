@@ -371,6 +371,13 @@ pub enum SpecKey {
     /// topology that may take that polygon mode, and false for one of
     /// `VK_PRIMITIVE_TOPOLOGY_POINT_LIST`.
     PolygonPoints,
+    /// Boolean: the pipeline runs dispatches whose threadgroups the GPU alone counts (default
+    /// false). Declared by a kernel with a private arena past the floor
+    /// (`RuntimeFact::PrivateArena`). Where it is true the kernel reads the counts at
+    /// [`PushField::GroupCountsAddress`] and its workgroups run their threadgroups in rounds;
+    /// where it is false each workgroup is one of Metal's threadgroups, the address is not read,
+    /// and the loop of the rounds runs once by constants alone, so a driver compiles none.
+    CountedGroups,
 }
 
 impl SpecKey {
@@ -466,10 +473,11 @@ pub enum PushField {
     /// there, its threadgroup size, its threads per grid where the draw states them, and its
     /// partial flag in its [`PushField::DispatchRegion`]. An indirect buffer holds counts in this
     /// layout. Placed after the region, so the push window always holds it. A kernel with a private
-    /// arena past the floor (`RuntimeFact::PrivateArena`) takes one too: 0 for a dispatch the
-    /// consumer counts, whose workgroups are its threadgroups, and for an indirect one the
-    /// address of its counts, whose threadgroups the kernel's workgroups run in rounds
-    /// (`RuntimeFact::PrivateArena` states the dispatch).
+    /// arena past the floor (`RuntimeFact::PrivateArena`) takes one too, which its pipelines of
+    /// [`SpecKey::CountedGroups`] true read alone: the address of an indirect dispatch's counts,
+    /// whose threadgroups the kernel's workgroups run in rounds (`RuntimeFact::PrivateArena`
+    /// states the dispatch). 0 for a dispatch the consumer counts, whose workgroups are its
+    /// threadgroups.
     GroupCountsAddress,
     /// Residual bind offset of a descriptor-form slot: the bind offset minus the descriptor base,
     /// modulo 2^32. A kernel's uniform view of a constant-space argument has none: its descriptor
@@ -644,6 +652,18 @@ pub enum PushField {
     /// (`StageModule::constant_data`), which the consumer keeps, unwritten, in memory of the
     /// pipeline's own for as long as the pipeline runs.
     ConstantDataAddress,
+    /// The device address (`u64`, a multiple of 4) of the texture buffers' swizzle table: 65,536
+    /// `u32`s, entry `i` the [`TexelSwizzle`](crate::metal::resource_word::TexelSwizzle) of the
+    /// texture buffer whose resource ID holds index `i`, 0 where no such texture buffer reads
+    /// through a swizzle. Pushed to a function compiled under `LoweringInputs::texel_swizzles` that
+    /// reads a texture buffer, and to no other.
+    TexelSwizzles,
+    /// The device address (`u64`, a multiple of 4) of the textures' level table: 65,536 `u32`s,
+    /// entry `i` the [`HandleLevels`](crate::metal::resource_word::HandleLevels) of the texture
+    /// whose resource ID holds index `i`: its last level and the first element of its levels' run
+    /// in set 1's storage array, or 0. Pushed to a function that reads or writes a storage texture
+    /// through a handle at a level other than the constant 0, and to no other.
+    HandleLevels,
     /// The size of the first level of the texture bound to the slot (`u32`): its width in bits
     /// 0-15 and its height in bits 16-31, 0 where the slot's resource ID is nil. A view's is its own
     /// first level's, a cube's a face's, a 1D texture's height 1. Sixteen bits hold any width or

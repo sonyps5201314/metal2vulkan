@@ -169,6 +169,9 @@ pub struct FragmentPass<'a> {
     /// a render descriptor, set by the compile layer from the vertex function it compiled; past
     /// the object and mesh functions' windows for a mesh pipeline's.
     pub(crate) push_base: u32,
+    /// A mesh render pipeline made for indirect command buffers
+    /// (`LoweringInputs::mesh_records`).
+    pub(crate) mesh_records: bool,
 }
 
 impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
@@ -188,6 +191,7 @@ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
                 .flatten(),
             depth_compare_clamp_mask: d.private.fragment_depth_compare_clamp_mask,
             push_base: 0,
+            mesh_records: false,
         }
     }
 }
@@ -206,6 +210,7 @@ impl<'a> From<&'a MeshPipelineDescriptor> for FragmentPass<'a> {
             alpha_test: None,
             depth_compare_clamp_mask: 0,
             push_base: crate::lower::push::MESH_END,
+            mesh_records: d.support_indirect_command_buffers,
         }
     }
 }
@@ -2574,6 +2579,7 @@ pub(crate) fn fragment_inputs(
     let mut out = v.lowering_inputs(crate::pipeline::sym::Stage::Fragment);
     out.multisampled = d.raster_sample_count > 1 && d.rasterization_enabled;
     out.max_call_stack_depth = call_stack_input(d.max_call_stack_depth);
+    out.mesh_records = d.mesh_records;
     // Where the function writes color 0's alpha as one, it goes by the attachments that gives.
     let opaque = (d.alpha_to_one)
         .then(|| {
@@ -3255,6 +3261,7 @@ fn lower_bounded<K>(
             merged,
             fence_words,
             held,
+            integer_halves,
             ..
         },
         entry_weight,
@@ -3289,7 +3296,8 @@ fn lower_bounded<K>(
     // emitted without in-place reads proved them (`stage_bound::emit`).
     let own_pixel_textures = own_pixel.unwrap_or_default();
     // A `half` rounded through `OpQuantizeToF16` (`QuantizeForm::Device`): the module records the
-    // native note on every profile, a result below the smallest normal half the device's.
+    // native note on every profile, a result below the smallest normal half the device's. One
+    // rounded by integer arithmetic (`QuantizeForm::Integer`) is Metal's, but for a NaN's bits.
     let mut precision = plan.precision.clone();
     let quantize = plan.families.arith.quantize;
     // Whether the device's 16-bit float controls make its conversions Metal's
@@ -3310,7 +3318,7 @@ fn lower_bounded<K>(
     // without them, and a driver's compiler may fold the pair into the value it started from or
     // fuse the `float` operation computing the value into the narrowing and round its exact result
     // once. The module records the native note on every device, a static note of the rounding.
-    let sixteen = quantize != crate::spirv::builder::QuantizeForm::Device;
+    let sixteen = quantize.sixteen();
     let converts = sixteen && halves.rounds;
     // A `half` so rounded, computed by the device's 16-bit arithmetic, or read from its bits or
     // encoded to them by the device's conversion: the entry declares the 16-bit float controls the
@@ -3354,7 +3362,11 @@ fn lower_bounded<K>(
     // conversion, computes `half` on the device's 16-bit instructions, or widens a `half` by the
     // device where that is not controlled to be Metal's, records each kind, and requires no fact.
     let native_half = [
-        (widens, PrecisionNote::NativeNanEncoding),
+        // The integer rounding hands a NaN on with its `float` bits.
+        (
+            widens || integer_halves.0 > 0,
+            PrecisionNote::NativeNanEncoding,
+        ),
         (device_quantize, PrecisionNote::NativeHalfQuantize),
         (
             converts || native_widening || half_arithmetic,
@@ -3491,7 +3503,7 @@ fn lower_bounded<K>(
         facts: plan.facts.clone(),
         subgroup: plan.subgroup,
         precision,
-        strategies: census(&plan),
+        strategies: census(&plan, integer_halves),
         stats,
         requirements,
         profile: p.fingerprint(),
@@ -3530,9 +3542,15 @@ fn kept_reflection(
     }
 }
 
-fn census(plan: &Plan) -> StrategyCensus {
+/// The census of `plan`'s strategies, and of the module's roundings to `half` by integer arithmetic
+/// (`Emitted::integer_halves`) where it holds any, with their words past the plan's estimates.
+fn census(plan: &Plan, integer_halves: (u32, u64)) -> StrategyCensus {
     let mut c = StrategyCensus::default();
-    for (name, (uses, words)) in plan.census() {
+    let integer = (integer_halves.0 > 0).then(|| {
+        let name = crate::lower::arith::narrow::BY_INTEGERS.to_owned();
+        (name, integer_halves)
+    });
+    for (name, (uses, words)) in plan.census().into_iter().chain(integer) {
         c.entries.insert(name, StrategyUse { uses, words });
     }
     c
@@ -3618,6 +3636,7 @@ fn stage_interface(
         private_bytes: plan.private_bytes,
         handle_float_images: plan.families.access.heap_extended,
         handle_float_writes: plan.families.texture.handle_float_writes,
+        handle_texel_reads: plan.families.texture.handle_texel_reads,
     }
 }
 

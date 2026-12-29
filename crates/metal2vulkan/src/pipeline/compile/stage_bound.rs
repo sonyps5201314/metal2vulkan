@@ -170,9 +170,11 @@ fn in_place(
             };
             let colors: Vec<u32> = (inputs.input_attachments.iter())
                 // A slot cannot read either plane as an ordinary colour. Only a
-                // framebuffer fetch decodes the colour and joins it with its alpha.
+                // framebuffer fetch decodes the colour and joins it with its alpha. Nor does one
+                // read the raw words of a padded format's.
                 .filter(|&(&color, &c)| {
                     c == class
+                        && inputs.held(color).raw().is_none()
                         && !inputs.held_colors.iter().any(|(&i, held)| {
                             let plane = held.unorm().and_then(|e| e.plane);
                             plane.is_some_and(|plane| color == i || color == plane)
@@ -288,6 +290,10 @@ fn weighed_module(
     // A structurizer variable whose value no later trip of a loop reads is ended at each
     // trip's top, so the driver carries none of it around the loop.
     crate::spirv::carry::end_dead_carries(&mut emitted.module, m)?;
+    // A variable some path reads before it stored it starts at 0.
+    crate::spirv::unset::start_at_zero(&mut emitted.module, m)?;
+    // A shared word loaded again behind the invocation's own atomic has a barrier before it.
+    crate::spirv::reread::fence_rereads(&mut emitted.module, m)?;
     let weight = crate::spirv::roll::bound_weight(&emitted.module, m)?;
     Ok((emitted, weight))
 }

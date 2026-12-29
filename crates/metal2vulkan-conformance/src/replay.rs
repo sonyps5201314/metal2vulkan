@@ -6,7 +6,7 @@
 
 use crate::allowance::{Justification, Offered};
 use crate::case::{inputs_node, Case, MetalSource, Side, Venue, INPUTS_SITE};
-use crate::compare::{compare_run, Unfired};
+use crate::compare::{compare_run, Unfired, Used};
 use crate::diff::{Divergence, DivergenceKind};
 use crate::recording::{self, Answer, Lookup, Recording};
 use crate::transcript::{Node, Sites, Transcript};
@@ -44,6 +44,8 @@ pub struct Allowances {
     pub named: usize,
     /// The ones no site of this run needed.
     pub unfired: Vec<Unfired>,
+    /// What the run used of each, in the order the case names them.
+    pub used: Vec<Used>,
 }
 
 impl Allowances {
@@ -86,6 +88,10 @@ pub fn replay(case: &dyn Case, side: &mut dyn Side) -> Result<Replayed, ReplayEr
     })?;
     replay_against(case, side, &recording)
 }
+
+/// Under which a replay records the failure that stopped a case, where the case recorded it at no
+/// site: Metal's run has none there, so the comparison reads it as the refusal it is.
+pub const STOPPED_SITE: &str = "stopped";
 
 /// [`replay`] against a recording already in hand.
 ///
@@ -133,6 +139,13 @@ pub fn replay_against(
     if let Some(stopped) = &abort {
         if let Some(needs) = &stopped.failure.lacks {
             sites.device_gap(&stopped.at, needs.clone());
+        }
+        // What stopped the run stands in the transcript whatever the case did: a case that ends
+        // by an abort of its own and records no error for it would read as one that reached fewer
+        // sites and differs in none, which no comparison calls a failure.
+        let recorded = stopped.failure.recorded();
+        if !sites.tell(&stopped.at, &recorded) {
+            sites.value(format!("{STOPPED_SITE}/{}", stopped.at), recorded);
         }
     }
     let mut announced = side.announced();
@@ -256,6 +269,7 @@ fn verdict_over(
         let used = Allowances {
             named: found.named,
             unfired: found.unfired.clone(),
+            used: found.used.clone(),
         };
         best = Some(better(best, (Verdict::of(&found, &answer.validated), used)));
     }

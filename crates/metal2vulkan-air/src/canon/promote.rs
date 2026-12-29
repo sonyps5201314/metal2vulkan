@@ -7,20 +7,21 @@
 //! last, which is a PHI where ways with different stores meet. A field is the bytes several
 //! accesses of an object ([`Object`]) share, and it is read as a value when
 //!
-//! - no memory call reads the object, none writes the field's bytes, and they lie in no array of it
-//!   that the run indexes;
+//! - no memory call reads the object, nor a load that may read any byte of it, no memory call writes
+//!   the field's bytes, and they lie in no array of it that the run indexes;
 //! - each of its accesses covers exactly the field, and all are of one type; and
 //! - that type is a scalar or a vector of numbers, and no store writes a pointer's bits, or a
-//!   pointer to memory that is no thread's (a buffer's, or a texture or sampler handle). A pointer
-//!   picked by the run between thread objects would leave them no typed form, so a field of those
-//!   stays in memory; one a function's address is stored in holds functions alone, and is read.
+//!   pointer to memory that is no thread's (a buffer's, a payload's, or a texture or sampler
+//!   handle). A pointer picked by the run between thread objects would leave them no typed form,
+//!   so a field of those stays in memory; one a function's address is stored in holds functions
+//!   alone, and is read.
 //!
 //! A load that a way reaches without a store reads bytes no store wrote, which Metal leaves
 //! undefined: it reads zero there.
 //!
 //! A PHI is a move on each way and a read, and a field live through many meeting ways may need more
 //! of them than it has accesses. Such a field stays in memory: what reads as values is never more
-//! than it was.
+//! than it was. A payload's pointer is read whatever it needs, as thread memory holds none.
 //!
 //! The PHIs are those of the pruned form, for a graph every loop of which has one entry: a block
 //! gets one for a field only where two of its predecessors end with different values and a load may
@@ -108,7 +109,10 @@ pub(super) fn read(
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<Option<Body>, Error> {
-    objects.retain(|o| !o.out && !o.copied && o.bytes.is_some() && !o.writes.is_empty());
+    // A load that may read any byte needs every store there is.
+    objects.retain(|o| {
+        !(o.out || o.copied || o.read_somewhere) && o.bytes.is_some() && !o.writes.is_empty()
+    });
     // What a load no store comes before reads, of each type a field may have.
     let mut zeros: BTreeMap<TypeId, Value> = BTreeMap::new();
     for &(_, _, ty) in objects.iter().flat_map(|o| &o.loads) {
@@ -227,6 +231,12 @@ fn object(
         }
         // A field no load reads needs no type: its stores go with the object, or stay.
         let ty = value_type(walk.cx, field);
+        let each = match ty.and_then(|ty| walk.cx.parts.types.get(ty)) {
+            Some(Type::Ptr {
+                space: AddrSpace::ObjectData,
+            }) => usize::MAX,
+            _ => each,
+        };
         match ty.and_then(|ty| Some((ty, *zeros.get(&ty)?))) {
             Some(ty) if walk.walked < MAX_WALKED => match walk.read(field, ty, each, m, held)? {
                 true => changed = true,
@@ -259,10 +269,10 @@ pub(super) fn is_value(parts: &ModuleParts, ty: TypeId) -> bool {
 /// Whether a field of type `ty` may be read as a value: numbers, and pointers to memory that is no
 /// thread's (the module docs).
 fn is_read(parts: &ModuleParts, ty: TypeId) -> bool {
-    use AddrSpace::{Constant, Device, Threadgroup};
+    use AddrSpace::{Constant, Device, ObjectData, Threadgroup};
     is_value(parts, ty)
         || matches!(parts.types.get(ty), Some(Type::Ptr { space })
-            if matches!(space, Constant | Device | Threadgroup))
+            if matches!(space, Constant | Device | ObjectData | Threadgroup))
 }
 
 /// The type `field`, the accesses that share its bytes, is read as a value of (module docs).

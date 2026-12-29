@@ -54,6 +54,7 @@ use crate::texture::{
     barrier_layers, Attachment, AttachmentView, OverCopy, ResolveCopy, ResolvedDepth, Texture,
     TextureObject,
 };
+use crate::Device;
 use ash::vk;
 use metal2vulkan::metal::format::{self as formats, FormatEmulation, WordAttachment};
 use metal2vulkan::metal::{PixelFormat, TextureType};
@@ -155,8 +156,10 @@ pub enum MultisampleStencilResolveFilter {
     #[default]
     Sample0,
     /// `MTLMultisampleStencilResolveFilterDepthResolvedSample`: the stencil of the sample whose
-    /// depth the depth resolve keeps. No Vulkan resolve mode picks it: refused, [`Gap::RenderPass`]
-    /// of [`RenderPassKind::ResolveFilter`].
+    /// depth the depth resolve keeps. Beside a depth that resolves by
+    /// [`Sample0`](MultisampleDepthResolveFilter::Sample0) that is sample 0's. Beside any other no
+    /// Vulkan resolve mode picks it: refused, [`Gap::RenderPass`] of
+    /// [`RenderPassKind::DepthResolvedSample`].
     DepthResolvedSample,
 }
 
@@ -454,10 +457,10 @@ pub struct RenderPassDescriptor {
     /// positions than the pass's samples, a coordinate outside `[0, 1)`, other positions in a pass
     /// of one sample, or on a device that answers no. Not built
     /// ([`RenderPassKind::SamplePositions`]): other positions at a sample count whose locations the
-    /// device does not offer, in a pass that resolves its depth attachment, or in a pass with a
-    /// depth attachment on a device without unified image layouts (`unifiedImageLayouts`), or whose
-    /// image format query does not make its image for them. A draw whose fragment function
-    /// interpolates at a sample in such a pass is not built either
+    /// device does not offer, in a pass that resolves its depth attachment, or beside a depth
+    /// attachment whose image format query does not make its image for them. A
+    /// fragment function that interpolates at a sample reads its input at the sample's position
+    /// here, as on Metal; a mesh pipeline state's that does so is not built
     /// ([`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)).
     pub sample_positions: Vec<crate::SamplePosition>,
     /// `openGLModeEnabled`, Apple SPI, `false` by default: the pass clips and maps clip space's z as
@@ -694,9 +697,9 @@ impl Resolve {
 impl Resolve {
     /// The resolve of a pass that goes on ([`Pass::continued`]), into the same level and layers,
     /// which are at home between the two.
-    fn continued(&self) -> Resolve {
+    fn continued(&self, device: &Device) -> Resolve {
         Resolve {
-            texture: self.texture.clone(),
+            texture: self.texture.held_with(device),
             attachment: self.attachment.clone(),
             copy: self.copy.clone(),
             stand_in: None,
@@ -988,13 +991,21 @@ impl Target {
     }
 
     /// The attachment of a pass that goes on ([`Pass::continued`]): the same level and layers,
-    /// loaded.
-    fn continued(&self) -> Target {
+    /// loaded. One an earlier pass of the command buffer before left in the feedback layout
+    /// (`crate::loops`) went home at its end, so this one renders it as a pass that finds it there.
+    fn continued(&self, device: &Device) -> Target {
+        let layout = match self.layout {
+            vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => {
+                rendered_in(self.attachment.home)
+            }
+            layout => layout,
+        };
         Target {
-            texture: self.texture.clone(),
+            layout,
+            texture: self.texture.held_with(device),
             attachment: self.attachment.clone(),
             load: vk::AttachmentLoadOp::LOAD,
-            resolve: (self.resolve.as_deref()).map(|resolve| Box::new(resolve.continued())),
+            resolve: (self.resolve.as_deref()).map(|resolve| Box::new(resolve.continued(device))),
             stand_in: None,
             ycbcr: None,
             at_home: false,
@@ -1405,6 +1416,17 @@ impl Pass {
         (self.each_target()).any(|t| t.load != vk::AttachmentLoadOp::LOAD)
     }
 
+    /// The aspects of its depth and stencil attachment its load writes whole
+    /// ([`Target::writes_whole`]).
+    pub(crate) fn whole_aspects(&self) -> vk::ImageAspectFlags {
+        let whole = |t: &Option<Target>, aspect| match t {
+            Some(t) if t.writes_whole(self.reach) => aspect,
+            _ => vk::ImageAspectFlags::empty(),
+        };
+        whole(&self.depth, vk::ImageAspectFlags::DEPTH)
+            | whole(&self.stencil, vk::ImageAspectFlags::STENCIL)
+    }
+
     /// The aspects of its depth and stencil attachment the pass renders read-only now
     /// ([`set_still`](Self::set_still)).
     pub(crate) fn still(&self) -> vk::ImageAspectFlags {
@@ -1421,7 +1443,13 @@ impl Pass {
         let stencil = (self.stencil.iter_mut()).map(|t| (t, vk::ImageAspectFlags::STENCIL));
         for (t, aspect) in depth.chain(stencil) {
             t.still = still.contains(aspect);
-            t.layout = still_in(t.attachment.home, t.attachment.aspects, still);
+            // One the pass moved to the general layout, for a draw that samples the image beside it,
+            // stays there.
+            let home = match t.layout {
+                vk::ImageLayout::GENERAL => t.layout,
+                _ => t.attachment.home,
+            };
+            t.layout = still_in(home, t.attachment.aspects, still);
         }
     }
 
@@ -1501,20 +1529,21 @@ impl Pass {
 
     /// The pass of a render encoder that goes on in another command buffer
     /// (`RenderCommandEncoder::continue_in`): the same attachments, areas and resolves, every
-    /// attachment loaded and none cleared. The pass has no attachment rendered through another
-    /// image (`YCbCrTarget`, [`StandIn`]), and moved none to the feedback layout.
-    pub(crate) fn continued(&self) -> Pass {
+    /// attachment loaded and none cleared, each held with `device`, of the command buffer it goes on
+    /// in. The pass has no attachment rendered through another image (`YCbCrTarget`, [`StandIn`]),
+    /// and moved none to the feedback layout itself.
+    pub(crate) fn continued(&self, device: &Device) -> Pass {
         let colors: Vec<_> = (self.colors.iter())
-            .map(|t| t.as_ref().map(Target::continued))
+            .map(|t| t.as_ref().map(|t| t.continued(device)))
             .collect();
-        let planes: Vec<_> = self.planes.iter().map(Target::continued).collect();
+        let planes: Vec<_> = self.planes.iter().map(|t| t.continued(device)).collect();
         let mut pass = Pass {
             clears_apart: false,
             formats: Formats::of(&colors, &planes),
             colors,
             planes,
-            depth: self.depth.as_ref().map(Target::continued),
-            stencil: self.stencil.as_ref().map(Target::continued),
+            depth: self.depth.as_ref().map(|t| t.continued(device)),
+            stencil: self.stencil.as_ref().map(|t| t.continued(device)),
             positions: self.positions.clone(),
             set_positions: self.set_positions.clone(),
             objects: None,
@@ -1962,7 +1991,17 @@ impl Pass {
                             MultisampleDepthResolveFilter::Max => vk::ResolveModeFlags::MAX,
                         };
                         if !core.resolve_modes.depth.contains(mode) {
-                            return Err(gap(RenderPassKind::ResolveFilter));
+                            // The stencil's filter keeps its name whatever the depth's modes.
+                            let s = &d.stencil_attachment;
+                            let into = s.resolve_texture.is_some();
+                            let of_depth = s.texture.is_some()
+                                && matches!(resolving(s.store_action, into), Ok(true))
+                                && s.stencil_resolve_filter
+                                    == MultisampleStencilResolveFilter::DepthResolvedSample;
+                            return Err(gap(match of_depth {
+                                true => RenderPassKind::DepthResolvedSample,
+                                false => RenderPassKind::ResolveFilter,
+                            }));
                         }
                         let into = ResolveInto {
                             texture: into,
@@ -2020,8 +2059,18 @@ impl Pass {
                             MultisampleStencilResolveFilter::Sample0 => {
                                 vk::ResolveModeFlags::SAMPLE_ZERO
                             }
+                            // The depth's resolve keeps sample 0.
+                            MultisampleStencilResolveFilter::DepthResolvedSample
+                                if (self.depth.as_ref())
+                                    .and_then(|depth| depth.resolve.as_ref())
+                                    .is_some_and(|resolve| {
+                                        resolve.mode == vk::ResolveModeFlags::SAMPLE_ZERO
+                                    }) =>
+                            {
+                                vk::ResolveModeFlags::SAMPLE_ZERO
+                            }
                             MultisampleStencilResolveFilter::DepthResolvedSample => {
-                                return Err(gap(RenderPassKind::ResolveFilter))
+                                return Err(gap(RenderPassKind::DepthResolvedSample))
                             }
                         };
                         if !core.resolve_modes.stencil.contains(mode) {
@@ -2689,6 +2738,14 @@ pub(crate) fn clear_color(
     if emulation == FormatEmulation::ExtendedRangeUnorm {
         return formats::extended_unorm_clear(pf, rgba)
             .map(|float32| vk::ClearColorValue { float32 });
+    }
+    if matches!(emulation, FormatEmulation::XChannel) {
+        // An RGBX format Metal renders into stores X as the bits of the green field it stores
+        // (`metal::format::x_channel_renders`): the clear colour's green goes to the fourth lane.
+        let float32 = rgba.map(|x| x as f32);
+        return Some(vk::ClearColorValue {
+            float32: [float32[0], float32[1], float32[2], float32[1]],
+        });
     }
     if !matches!(
         emulation,

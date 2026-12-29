@@ -3,28 +3,36 @@
 //! parameters), under a device cfg on every device of the cfg's kind: random encoder calls,
 //! dispatches among them, on three kernels (two textures and four buffers, two buffers, and one
 //! buffer read and written, whose push also holds two samplers, a texture, a slot's stride and the
-//! stage-in region), with buffers of their own, two of one heap and one under a texture in
-//! an image of its own, bound at offsets, as bytes and to nothing, textures, samplers, resources
-//! declared, memory barriers and stage-in regions, whole and partial grids and indirect
-//! dispatches. Each sequence runs twice: as an encoder runs it, and with everything the encoder
-//! kept forgotten before each dispatch, so that each finds its facts, walks its resources and
-//! fills its parameters anew. Both take the same barriers for the same causes and the same copies
-//! over buffers, hold the same push bytes at each dispatch of the third kernel, and leave the same
-//! words. In an unoptimised build each kept state is also checked where it is used, against the
-//! walk or the fill it stands for, in every test that dispatches or draws.
+//! stage-in region), with buffers of their own, two of one heap, one Managed and one under a
+//! texture in an image of its own, bound at offsets, as bytes and to nothing, textures, samplers,
+//! resources declared, memory barriers and stage-in regions, whole and partial grids at
+//! threadgroups of several sizes and indirect dispatches, in the form of a Managed buffer the
+//! device has and in the two-copy one, and with that texture and its buffer among them and without:
+//! in each, some dispatches go by their last one's facts alone
+//! (`ComputeCommandEncoder::dispatch_again`). Each sequence runs twice: as an encoder runs it, and
+//! with everything the encoder kept forgotten before each dispatch, so that each finds its facts,
+//! walks its resources and fills its parameters anew. Both take the same barriers for the same
+//! causes and the same copies over buffers, write as many descriptor sets, push as often, hold the
+//! same push bytes at each dispatch of the third kernel, count the same blocks as written
+//! ([`crate::CommandBuffer::wrote_block`]) and the host as reached at each dispatch, and leave the
+//! same words. In an unoptimised build each kept state is also checked where it is used, against
+//! the walk or the fill it stands for, in every test that dispatches or draws.
 //!
 //! `llvm-as` assembles two of the kernels.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::buffer::BufferObject;
+    use crate::encoder::DISPATCHED_AGAIN;
     use crate::hazard::Access;
     use crate::pipeline::{Field, FieldValue, Place};
-    use crate::tests::command::on_device::{each_device, ran, Arena};
+    use crate::tests::command::on_device::{each_device_in_both_forms, ran, Arena};
     use crate::tests::compute::on_device::{interface, slots_kernel, sources};
     use crate::tests::copy_over::on_device::copied;
     use crate::tests::kernels;
+    use crate::tests::managed::on_device::new_managed;
     use crate::{
-        Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType,
+        BlockId, Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType,
         FunctionDescriptor, HeapRange, IndexClass, Library, MemoryClass, PixelFormat, Region,
         Resource, ResourceUsage, SamplerDescriptor, SamplerState, StageSource, Texture,
         TextureDescriptor, TextureType, TextureUsage,
@@ -55,6 +63,8 @@ mod on_device {
     struct Objects {
         states: [ComputePipelineState; 3],
         buffers: Vec<Buffer>,
+        /// The blocks they lie in.
+        blocks: Vec<BlockId>,
         textures: Vec<Texture>,
         samplers: [SamplerState; 2],
         arguments: Buffer,
@@ -81,14 +91,19 @@ mod on_device {
         ComputePipelineState::for_test(device, &kernels::STEP, interface).expect("the step kernel")
     }
 
-    /// What a sequence did: the dispatches' barriers by source, the copies over buffers and the
-    /// push bytes of each dispatch of the third kernel, its stage-in region's address in the ring as
-    /// how many of them came before it, and the bytes each buffer holds at its end.
+    /// What a sequence did: the dispatches' barriers by source, the copies over buffers, the pushes
+    /// recorded, the descriptor sets written and those bound again as they were, and the push bytes
+    /// of each dispatch of the third kernel, its stage-in region's address in the ring as how many
+    /// of them came before it, whether a write of each dispatch or of one before it in its segment
+    /// is one the host may read, with which blocks are written by then, and the bytes each buffer
+    /// holds at its end.
     #[derive(Debug, PartialEq)]
     struct Did {
         barriers: [u64; 9],
         copies: [u64; 2],
+        bound: [u64; 3],
         pushed: Vec<Vec<u8>>,
+        written: Vec<(bool, Vec<bool>)>,
         words: Vec<Vec<u8>>,
     }
 
@@ -97,17 +112,21 @@ mod on_device {
     }
 
     /// The calls of `seed`'s sequence in one encoder of `kind`, all kept forgotten before each
-    /// dispatch where `forget`, and how many dispatches found something kept.
+    /// dispatch where `forget`, and how many dispatches found something kept, and how many went by
+    /// the last one's facts alone.
     fn sequence(
         name: &str,
         device: &Device,
         objects: &Objects,
         (kind, seed, forget): (DispatchType, u64, bool),
-    ) -> (Did, usize) {
+    ) -> (Did, [usize; 2]) {
         for (k, buffer) in objects.buffers.iter().enumerate() {
             for at in 0..BYTES {
                 // SAFETY: the buffer is alive, at least `BYTES` long, and no work uses it.
                 unsafe { contents(buffer).add(at).write((at * 7 + k * 31) as u8) };
+            }
+            if buffer.managed() {
+                (buffer.did_modify_range(0, BYTES as u64)).expect("a Managed buffer's range");
             }
         }
         let ok = |result: Result<(), crate::Error>| {
@@ -122,7 +141,9 @@ mod on_device {
             .expect("an encoder");
         ok(encoder.set_compute_pipeline_state(&objects.states[0]));
         let (mut kept, mut state, mut pushed) = (0, 0, Vec::new());
+        let again = DISPATCHED_AGAIN.get();
         let mut regions: Vec<[u8; 8]> = Vec::new();
+        let mut written = Vec::new();
         // The buffer and offset each slot was last given a stride with.
         let mut strided = [(None, 0); 4];
         for _ in 0..CALLS {
@@ -196,8 +217,20 @@ mod on_device {
                         12 | 13 if state < 2 => {
                             ok(encoder.dispatch_threads([20, 1, 1], [16, 1, 1]))
                         }
+                        // One group, and several with the last one partial, of none to 64 threads.
+                        14..=19 if state < 2 => {
+                            let threads = random.below(9) as u32 * 8;
+                            let group = [threads.max(1), 16, 5][random.below(3)];
+                            ok(encoder.dispatch_threads([threads, 1, 1], [group, 1, 1]));
+                        }
                         _ => ok(encoder.dispatch_threadgroups([1, 1, 1], [16, 1, 1])),
                     }
+                    let building = encoder.building();
+                    let blocks = objects
+                        .blocks
+                        .iter()
+                        .map(|id| building.wrote_block_for_test(*id));
+                    written.push((building.wrote_host_for_test(), blocks.collect()));
                     if state == 2 {
                         let mut push = encoder.pushed().to_vec();
                         let region: [u8; 8] = push[64..72].try_into().expect("an address");
@@ -230,10 +263,16 @@ mod on_device {
                 after.over_copies - before.over_copies,
                 after.over_copy_bytes - before.over_copy_bytes,
             ],
+            bound: [
+                after.pushes - before.pushes,
+                after.buffer_sets_written - before.buffer_sets_written,
+                after.buffer_sets_held - before.buffer_sets_held,
+            ],
             pushed,
+            written,
             words,
         };
-        (did, kept)
+        (did, [kept, DISPATCHED_AGAIN.get() - again])
     }
 
     #[test]
@@ -243,7 +282,7 @@ mod on_device {
             let bitcode = llvm_assemble_text(&slots_kernel(textures, buffers));
             libraries.push(Library::from_air(&bitcode).expect("the library"));
         }
-        each_device(|name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             let state = |library: &Library| {
                 let function = library.function("slots").expect("the kernel");
                 let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
@@ -253,7 +292,8 @@ mod on_device {
                     .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
                     .unwrap_or_else(|error| panic!("{name}: {error}"))
             };
-            let mut arena = Arena::new(&device);
+            // A block for each buffer, and one for the arguments.
+            let mut arenas: Vec<_> = (0..4).map(|_| Arena::new(&device)).collect();
             let block = (device.take_block(MemoryClass::Shared, 4096))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let heap = HeapRange {
@@ -261,15 +301,19 @@ mod on_device {
                 offset: 0,
                 len: 4096,
             };
-            let mut buffers = vec![arena.buffer(), arena.buffer(), arena.buffer()];
+            let mut buffers: Vec<_> = arenas[1..].iter_mut().map(Arena::buffer).collect();
             for offset in [0, 256] {
                 buffers.push(
                     (device.new_heap_buffer(heap, offset, BYTES as u64))
                         .unwrap_or_else(|error| panic!("{name}: {error}")),
                 );
             }
-            let (cpu, under, over) = copied(name, &device, TextureUsage::SHADER_READ);
-            buffers.push(under);
+            let bytes = (device.take_block(MemoryClass::Shared, 4096))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            buffers.push(
+                new_managed(&device, bytes.id, 0, BYTES as u64, BYTES as u64)
+                    .unwrap_or_else(|error| panic!("{name}: {error}")),
+            );
             let _textures = device
                 .grant_indices(IndexClass::Texture, 1, 1)
                 .expect("a grant");
@@ -283,27 +327,44 @@ mod on_device {
                 (device.new_sampler_state(&SamplerDescriptor::new(), index))
                     .unwrap_or_else(|error| panic!("{name}: {error}"))
             };
-            let arguments = arena.buffer();
+            let arguments = arenas[0].buffer();
             for (at, word) in [1u32; 3].into_iter().enumerate() {
                 // SAFETY: the buffer is alive, 256 bytes long, and no work uses it.
                 unsafe { contents(&arguments).cast::<u32>().add(at).write(word) };
             }
-            let objects = Objects {
+            let mut objects = Objects {
                 states: [state(&libraries[0]), state(&libraries[1]), stepped(&device)],
+                blocks: buffers.iter().map(|b| b.held().0.memory.id).collect(),
                 buffers,
-                textures: vec![plain, over],
+                textures: vec![plain],
                 samplers: [sampler(1), sampler(2)],
                 arguments,
             };
-            for kind in [DispatchType::Serial, DispatchType::Concurrent] {
+            let mut cpu = None;
+            for (kind, overs) in [
+                (DispatchType::Serial, false),
+                (DispatchType::Concurrent, false),
+                (DispatchType::Serial, true),
+                (DispatchType::Concurrent, true),
+            ] {
+                if overs && cpu.is_none() {
+                    let (block, under, over) = copied(name, &device, TextureUsage::SHADER_READ);
+                    objects.blocks.push(under.held().0.memory.id);
+                    objects.buffers.push(under);
+                    objects.textures.push(over);
+                    cpu = Some(block);
+                }
+                let mut by_facts = 0;
                 for seed in 0..SEEDS {
                     let run = |forget| sequence(name, &device, &objects, (kind, seed, forget));
-                    let ((anew, none), (mut kept, found)) = (run(true), run(false));
+                    let ((anew, none), (mut kept, [found, again])) = (run(true), run(false));
                     assert_eq!(
-                        none, 0,
+                        none,
+                        [0, 0],
                         "{name}, {kind:?}, seed {seed}: kept though forgotten"
                     );
                     assert!(found > 0, "{name}, {kind:?}, seed {seed}: nothing kept");
+                    by_facts += again;
                     if kind == DispatchType::Concurrent {
                         // Its dispatches race where the program asks for no barrier.
                         kept.words.clone_from(&anew.words);
@@ -311,15 +372,318 @@ mod on_device {
                     assert_eq!(kept, anew, "{name}, {kind:?}, seed {seed}");
                     println!(
                         "{name}, {kind:?}, seed {seed}: {found} dispatches after one of the same, \
-                         barriers {:?}, copies {:?}",
-                        kept.barriers, kept.copies
+                         {again} by its facts alone, barriers {:?}, copies {:?}, bound {:?}",
+                        kept.barriers, kept.copies, kept.bound
+                    );
+                }
+                assert!(
+                    by_facts > 0,
+                    "{name}, {kind:?}, a texture over a buffer {overs}: none by its last one's facts"
+                );
+            }
+            drop((objects, arenas));
+            for block in [block, cpu.expect("a texture over a buffer's block"), bytes] {
+                (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+        });
+    }
+
+    /// Another buffer of the same memory at a slot leaves the encoder the facts its last dispatch
+    /// found, as they say nothing of the one buffer: whether a buffer of the slot's has a device
+    /// copy and whether the host reads what is written there, which is the same of both. What is a
+    /// buffer's own is taken at each dispatch: its block, which counts as written
+    /// ([`crate::CommandBuffer::wrote_block`]) from the dispatch that writes it and not before; its
+    /// identity in the hazard sets, so a write after one of the same buffer takes a barrier, one after
+    /// another buffer's none, and one after a heap's other buffer, which shares the heap's identity,
+    /// none where their bytes lie apart; and its address, so each buffer's words are stepped as often
+    /// as it was bound.
+    #[test]
+    fn every_device_takes_another_buffer_s_own_block_and_hazards_with_the_facts_kept() {
+        each_device_in_both_forms(|name, _, device| {
+            let state = stepped(&device);
+            let mut arenas = [Arena::new(&device), Arena::new(&device)];
+            let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a Shared block");
+            let heap = HeapRange {
+                block: block.id,
+                offset: 0,
+                len: 4096,
+            };
+            let placed = |at| (device.new_heap_buffer(heap, at, BYTES as u64)).expect("a buffer");
+            let buffers = [
+                arenas[0].buffer(),
+                arenas[1].buffer(),
+                placed(0),
+                placed(256),
+            ];
+            let blocks = buffers.each_ref().map(|b| b.held().0.memory.id);
+            assert_eq!(blocks[2], blocks[3], "a heap's buffers lie in its block");
+            // The buffers bound one after another, a dispatch each, and the barriers they take.
+            let orders: [(&[usize], u64); 8] = [
+                (&[0, 1], 0),
+                (&[0, 1, 0], 1),
+                (&[0, 1, 0, 1], 1),
+                (&[2, 3], 0),
+                (&[2, 3, 2], 1),
+                (&[0, 2, 1, 3], 0),
+                (&[0, 2, 0, 2, 3], 1),
+                (&[1, 2, 0, 2], 1),
+            ];
+            let queue = device.new_command_queue(4).expect("a queue");
+            for (order, barriers) in orders {
+                for buffer in &buffers {
+                    // SAFETY: the buffer is alive, `BYTES` long, and no work uses it.
+                    unsafe { contents(buffer).write_bytes(0, BYTES) };
+                }
+                let before = device.counters().metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                let mut written: Vec<BlockId> = Vec::new();
+                for (at, &buffer) in order.iter().enumerate() {
+                    encoder
+                        .set_buffer(Some(&buffers[buffer]), 0, 0)
+                        .expect("a buffer");
+                    assert_eq!(
+                        encoder.facts_held(),
+                        at > 0,
+                        "{name}, {order:?}: the facts at dispatch {at}"
+                    );
+                    let counted = |encoder: &mut crate::ComputeCommandEncoder| {
+                        blocks.map(|id| encoder.building().wrote_block_for_test(id))
+                    };
+                    let want = |written: &[BlockId]| blocks.map(|id| written.contains(&id));
+                    assert_eq!(
+                        counted(&mut encoder),
+                        want(&written),
+                        "{name}, {order:?}: the blocks written before dispatch {at}"
+                    );
+                    encoder
+                        .dispatch_threadgroups([1, 1, 1], [16, 1, 1])
+                        .expect("a dispatch");
+                    written.push(blocks[buffer]);
+                    assert_eq!(
+                        counted(&mut encoder),
+                        want(&written),
+                        "{name}, {order:?}: the blocks written by dispatch {at}"
+                    );
+                }
+                encoder.end_encoding();
+                ran(name, &command_buffer);
+                let taken = sources(&device.counters().metrics(), &before);
+                assert_eq!(
+                    taken.iter().sum::<u64>(),
+                    barriers,
+                    "{name}, {order:?}: the barriers, by source {taken:?}"
+                );
+                for (at, buffer) in buffers.iter().enumerate() {
+                    let times = order.iter().filter(|&&bound| bound == at).count();
+                    // SAFETY: the buffer is alive and its work completed.
+                    let word = unsafe { contents(buffer).cast::<u32>().read_volatile() };
+                    assert_eq!(
+                        word,
+                        (1 << times) - 1,
+                        "{name}, {order:?}: buffer {at}'s word"
                     );
                 }
             }
-            drop((objects, arena));
-            for block in [block, cpu] {
-                (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+            drop((buffers, arenas, state));
+            device.release_block(block).expect("the block back");
+        });
+    }
+
+    /// What a sequence of two slots does: a dispatch that reads the first buffer and writes the
+    /// second, a barrier of the program's, or an indirect dispatch, of the buffers bound, by the
+    /// arguments in buffer 4.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Copy(usize, usize),
+        Barrier,
+        Indirect,
+    }
+
+    /// A dispatch that holds another buffer at one slot adds that buffer alone to the hazard sets,
+    /// which hold the rest since the dispatch before it. What it depends on is asked of both: an
+    /// unchanged slot depends on a write made by it before, and on one made through the slot that
+    /// changed. A barrier empties the sets, its own included, and after it the unchanged slots are
+    /// in them again. In a concurrent encoder a write the program does not order shows where the
+    /// buffer written then holds an indirect dispatch's arguments.
+    #[test]
+    fn every_device_orders_a_dispatch_with_another_buffer_beside_those_that_stay() {
+        use Step::{Barrier, Copy, Indirect};
+        const WORDS: usize = 16;
+        let bitcode = llvm_assemble_text(&slots_kernel(0, 2));
+        let library = Library::from_air(&bitcode).expect("the library");
+        each_device_in_both_forms(|name, _, device| {
+            let function = library.function("slots").expect("the kernel");
+            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                FunctionDescriptor::new(function),
+            ));
+            let state = device
+                .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut arenas: [Arena; 5] = std::array::from_fn(|_| Arena::new(&device));
+            let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a Shared block");
+            let heap = HeapRange {
+                block: block.id,
+                offset: 0,
+                len: 4096,
+            };
+            // Buffers 5 and 6 are a heap's, apart in it.
+            let placed = |at| (device.new_heap_buffer(heap, at, BYTES as u64)).expect("a buffer");
+            let [a, b, c, d, e] = arenas.each_mut().map(Arena::buffer);
+            let buffers = [a, b, c, d, e, placed(0), placed(256)];
+            let serial = DispatchType::Serial;
+            let concurrent = DispatchType::Concurrent;
+            let orders: [(DispatchType, &[Step], u64); 16] = [
+                (serial, &[Copy(0, 1), Copy(0, 2), Copy(0, 3)], 0),
+                // A slot that stays writes what it wrote.
+                (serial, &[Copy(0, 1), Copy(2, 1)], 1),
+                // One that stays reads what the slot that changed wrote.
+                (serial, &[Copy(1, 1), Copy(1, 2)], 1),
+                (serial, &[Copy(0, 1), Copy(1, 2), Copy(1, 3)], 1),
+                // Behind the second's own barrier the sets hold the write of the slot that stays.
+                (serial, &[Copy(0, 1), Copy(2, 1), Copy(1, 3)], 2),
+                // And the read of one.
+                (serial, &[Copy(3, 1), Copy(3, 2), Copy(2, 3)], 1),
+                (serial, &[Copy(3, 1), Copy(1, 2), Copy(1, 3), Copy(0, 1)], 2),
+                // The first dispatch's write, two dispatches later.
+                (serial, &[Copy(0, 1), Copy(0, 2), Copy(0, 3), Copy(1, 3)], 1),
+                (
+                    serial,
+                    &[Copy(0, 1), Barrier, Copy(0, 2), Copy(0, 3), Copy(2, 3)],
+                    2,
+                ),
+                (concurrent, &[Copy(0, 1), Copy(0, 2), Copy(0, 3)], 0),
+                (
+                    concurrent,
+                    &[Copy(0, 1), Barrier, Copy(1, 2), Copy(1, 3)],
+                    1,
+                ),
+                (concurrent, &[Copy(0, 1), Copy(0, 4), Indirect], 1),
+                (concurrent, &[Copy(0, 4), Copy(0, 1), Indirect], 1),
+                (concurrent, &[Copy(0, 1), Copy(0, 2), Indirect], 0),
+                // A read of one of a heap's buffers, which take one identity, by its bytes.
+                (serial, &[Copy(0, 1), Copy(5, 2), Copy(3, 5)], 1),
+                (serial, &[Copy(0, 1), Copy(5, 2), Copy(3, 6)], 0),
+            ];
+            let queue = device.new_command_queue(4).expect("a queue");
+            for (kind, steps, barriers) in orders {
+                // Buffers 0 and 4 hold the arguments of a dispatch of one threadgroup.
+                let mut held: [[u32; WORDS]; 7] = std::array::from_fn(|k| {
+                    std::array::from_fn(|at| if k % 4 == 0 { 1 } else { (k * 100 + at) as u32 })
+                });
+                for (buffer, words) in buffers.iter().zip(&held) {
+                    // SAFETY: the buffer is alive, 256 bytes long, and no work uses it.
+                    unsafe { contents(buffer).cast::<[u32; WORDS]>().write(*words) };
+                }
+                let before = device.counters().metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder =
+                    (command_buffer.compute_command_encoder(kind)).expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                let mut bound = [usize::MAX; 2];
+                for step in steps {
+                    match *step {
+                        Barrier => {
+                            encoder.memory_barrier();
+                            continue;
+                        }
+                        Copy(from, to) => {
+                            for (slot, buffer) in [from, to].into_iter().enumerate() {
+                                if bound[slot] != buffer {
+                                    let bound = Some(&buffers[buffer]);
+                                    (encoder.set_buffer(bound, 0, slot as u32)).expect("a buffer");
+                                }
+                            }
+                            bound = [from, to];
+                            (encoder.dispatch_threadgroups([1, 1, 1], [WORDS as u32, 1, 1]))
+                                .expect("a dispatch");
+                        }
+                        Indirect => encoder
+                            .dispatch_threadgroups_with_indirect_buffer(
+                                &buffers[4],
+                                0,
+                                [WORDS as u32, 1, 1],
+                            )
+                            .expect("an indirect dispatch"),
+                    }
+                    held[bound[1]] = held[bound[0]];
+                }
+                encoder.end_encoding();
+                ran(name, &command_buffer);
+                let taken = sources(&device.counters().metrics(), &before);
+                assert_eq!(
+                    taken.iter().sum::<u64>(),
+                    barriers,
+                    "{name}, {kind:?}, {steps:?}: the barriers, by source {taken:?}"
+                );
+                for (at, (buffer, words)) in buffers.iter().zip(&held).enumerate() {
+                    // SAFETY: the buffer is alive, 256 bytes long, and its work completed.
+                    let found = unsafe { contents(buffer).cast::<[u32; WORDS]>().read_volatile() };
+                    assert_eq!(found, *words, "{name}, {kind:?}, {steps:?}: buffer {at}");
+                }
             }
+            drop((buffers, arenas));
+            device.release_block(block).expect("the block back");
+        });
+    }
+
+    /// A copy over a buffer comes between two dispatches with a barrier of its own, which empties the
+    /// hazard sets, so the second adds the buffers of all its slots though it holds another at one
+    /// alone: the third writes what the second read through the slot that stayed, behind a barrier.
+    #[test]
+    fn every_device_marks_the_slots_that_stay_again_behind_a_copy_over_a_buffer() {
+        const WORDS: usize = 16;
+        let library = Library::from_air(&llvm_assemble_text(&slots_kernel(0, 2)));
+        let library = library.expect("the library");
+        each_device_in_both_forms(|name, _, device| {
+            let function = library.function("slots").expect("the kernel");
+            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                FunctionDescriptor::new(function),
+            ));
+            let state = device
+                .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let (cpu, under, over) = copied(name, &device, TextureUsage::SHADER_READ);
+            let mut arenas: [Arena; 3] = std::array::from_fn(|_| Arena::new(&device));
+            let [stays, other, added] = arenas.each_mut().map(Arena::buffer);
+            for buffer in [&under, &stays, &other] {
+                // SAFETY: the buffer is alive, at least `BYTES` long, and no work uses it.
+                unsafe { contents(buffer).write_bytes(0, BYTES) };
+            }
+            let words: [u32; WORDS] = std::array::from_fn(|at| at as u32 + 1);
+            // SAFETY: the buffer is alive, 256 bytes long, and no work uses it.
+            unsafe { contents(&added).cast::<[u32; WORDS]>().write(words) };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let before = device.counters().metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder =
+                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            (encoder.use_resource(Resource::Texture(&over), ResourceUsage::READ))
+                .expect("a declaration");
+            // The first writes under the texture they all declare, whose image the second takes.
+            for slots in [[&stays, &under], [&stays, &other], [&added, &stays]] {
+                for (slot, buffer) in slots.into_iter().enumerate() {
+                    (encoder.set_buffer(Some(buffer), 0, slot as u32)).expect("a buffer");
+                }
+                (encoder.dispatch_threadgroups([1, 1, 1], [WORDS as u32, 1, 1]))
+                    .expect("a dispatch");
+            }
+            encoder.end_encoding();
+            ran(name, &command_buffer);
+            let after = device.counters().metrics();
+            assert_eq!(after.over_copies - before.over_copies, 2, "{name}: copies");
+            let taken = sources(&after, &before);
+            assert_eq!(taken.iter().sum::<u64>(), 1, "{name}: barriers {taken:?}");
+            for (buffer, held) in [(&stays, words), (&other, [0; WORDS])] {
+                // SAFETY: the buffer is alive, 256 bytes long, and its work completed.
+                let found = unsafe { contents(buffer).cast::<[u32; WORDS]>().read_volatile() };
+                assert_eq!(found, held, "{name}");
+            }
+            drop((over, under, stays, other, added, arenas));
+            device.release_block(cpu).expect("the block back");
         });
     }
 }

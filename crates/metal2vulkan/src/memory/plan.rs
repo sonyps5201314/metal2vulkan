@@ -42,9 +42,9 @@ use std::sync::Arc;
 use super::abi_index::AbiIndex;
 use super::alloca::{self, Room, Strides, TypedSize};
 use super::provenance::{
-    self, grow, imageblock_cell, twos, CellFacts, Class, ConstForm, Extent, HandleClass,
-    OffsetRange, PrivForm, Provenance, Repr, Root, RootSetId, RootSets, RootUse, Shape,
-    ALIGN_LOG_CAP,
+    self, grow, imageblock_cell, indices_of, twos, CellFacts, Class, ConstForm, Extent,
+    HandleClass, Indices, OffsetRange, PrivForm, Provenance, Repr, Root, RootSetId, RootSets,
+    RootUse, Shape, ALIGN_LOG_CAP,
 };
 use super::window;
 use crate::air::abi::{self, AbiInt, ImageblockArg, ImageblockKind, ParamRole};
@@ -379,8 +379,8 @@ pub struct MemoryPlan {
     /// argument's, by parameter, each with that alignment's base-2 logarithm
     /// ([`stated_alignments`]).
     pub stated: Vec<(u32, u8)>,
-    /// The device and constant pointer values whose offset is a constant plus a dynamic multiple of
-    /// each of some strides (`Shape::Strided`: one dynamic index a nested array level), with that
+    /// The device and constant pointer values, and those into the private arena, whose offset is a
+    /// constant plus a dynamic multiple of each of some strides (`Shape::Strided`: one dynamic index a nested array level), with that
     /// base and those strides, sorted by value.
     pub strided: Vec<(ValueId, i64, Strides)>,
     /// The offset shape of every pointer value into a typed object, sorted by value: what typed
@@ -422,13 +422,11 @@ pub struct MemoryPlan {
     pub blob: Option<ConstantBlob>,
     /// Which allocas forward the pointers stored into them (pointer cells).
     pub cells: CellFacts,
-    /// The GEPs into array fields, sorted, each with its extent (`provenance::array_geps`):
-    /// provenance bounds their offsets to their arrays, so lowering keeps each run-time index of
-    /// one into the private arena inside its array ([`MemoryPlan::is_array_gep`]).
-    pub array_geps: Vec<(InstId, i64)>,
-    /// The handle words merged at a join (`provenance::WordWebs`): each sink of a web that holds
-    /// handles has its sources' facts, and lowering holds the web's integers as handle indices.
-    pub words: crate::memory::provenance::WordWebs,
+    /// The GEPs whose indices lowering holds to their arrays, sorted
+    /// (`provenance::Provenance::held_geps`).
+    pub held_geps: Vec<InstId>,
+    /// What each GEP's run-time indices are known to be, sorted.
+    pub indices: Vec<(InstId, Indices)>,
     /// The entry's bindings by parameter and layouts' members by offset, indexed once.
     pub abi: AbiIndex,
     /// The `<64 x T>` instructions that are simdgroup matrices' fragments, sorted
@@ -542,8 +540,9 @@ impl MemoryPlan {
         1 << base.min(self.offset_twos(v))
     }
 
-    /// `(base, strides)` when the offset of device or constant pointer value `v` is `base` plus a
-    /// dynamic multiple of each stride (`Shape::Strided`); `None` for any other shape.
+    /// `(base, strides)` when the offset of `v`, a device or constant pointer or one into the
+    /// private arena, is `base` plus a dynamic multiple of each stride (`Shape::Strided`); `None`
+    /// for any other shape.
     pub fn strided(&self, v: Value) -> Option<(i64, Strides)> {
         let id = self.values.id(v)?;
         let at = self
@@ -630,16 +629,19 @@ impl MemoryPlan {
             + self.layouts.retained_bytes()
             + self.cells.retained_bytes()
             + self.abi.retained_bytes()
-            + self.array_geps.capacity() * std::mem::size_of::<(InstId, i64)>()
-            + self.words.retained_bytes()
+            + self.held_geps.capacity() * std::mem::size_of::<InstId>()
+            + self.indices.capacity() * std::mem::size_of::<(InstId, Indices)>()
     }
 
-    /// Whether `getelementptr` `id` is a GEP into an array field (`provenance::array_geps`),
-    /// whose offsets provenance bounds to its array.
-    pub fn is_array_gep(&self, id: InstId) -> bool {
-        self.array_geps
-            .binary_search_by_key(&id, |(g, _)| *g)
-            .is_ok()
+    /// Whether lowering holds the run-time indices of `getelementptr` `id` to their arrays
+    /// (`provenance::Provenance::held_geps`).
+    pub fn is_held_gep(&self, id: InstId) -> bool {
+        self.held_geps.binary_search(&id).is_ok()
+    }
+
+    /// What the run-time indices of `getelementptr` `id` are known to be.
+    pub fn indices(&self, id: InstId) -> Indices {
+        indices_of(&self.indices, id)
     }
 
     /// `(slot index, exact byte offset)` when `v` is a buffer pointer whose only root is one
@@ -967,8 +969,8 @@ impl Planner<'_> {
             blob,
             cells: prov.cells,
             abi: prov.abi,
-            array_geps: prov.array_geps,
-            words: prov.words,
+            held_geps: prov.held_geps,
+            indices: prov.indices,
             fragment_values,
         };
         plan.stated = stated_alignments(e, &plan, m)?;
@@ -1593,7 +1595,7 @@ impl Planner<'_> {
                             .ok_or_else(|| invariant("a constant out of range"))?;
                         let parts: Box<[(ConstId, TypeId)]> = match &k.value {
                             Const::Null | Const::Undef | Const::Poison => Box::new([]),
-                            Const::Int(_) | Const::Float(_) => {
+                            Const::Int(_) | Const::Wide(_) | Const::Float(_) => {
                                 let n = self
                                     .layouts
                                     .store_size(ty)
@@ -1748,14 +1750,18 @@ impl Planner<'_> {
                 .ok_or_else(|| invariant("a constant out of range"))?;
             match &k.value {
                 Const::Null | Const::Undef | Const::Poison => {}
-                Const::Int(v) | Const::Float(v) => {
+                Const::Int(_) | Const::Wide(_) | Const::Float(_) => {
+                    let words = match &k.value {
+                        Const::Int(v) | Const::Float(v) => std::slice::from_ref(v),
+                        Const::Wide(words) => words,
+                        _ => &[],
+                    };
                     let n = self
                         .layouts
                         .store_size(ty)
                         .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
                     let n =
                         usize::try_from(n).map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
-                    let bytes = v.to_le_bytes();
                     let to = at
                         .checked_add(n)
                         .filter(|&to| to <= end)
@@ -1763,8 +1769,9 @@ impl Planner<'_> {
                     let dst = out
                         .get_mut(at..to)
                         .ok_or_else(|| invariant("a blob write out of range"))?;
-                    for (i, d) in dst.iter_mut().enumerate() {
-                        *d = bytes.get(i).copied().unwrap_or(0);
+                    let bytes = words.iter().flat_map(|word| word.to_le_bytes());
+                    for (d, byte) in dst.iter_mut().zip(bytes.chain(std::iter::repeat(0))) {
+                        *d = byte;
                     }
                 }
                 Const::Aggregate(elems) => {
@@ -2481,8 +2488,9 @@ impl Planner<'_> {
     }
 
     /// Whether some pointer into the threadgroup arena may be null: a root set holds the null
-    /// root and a threadgroup object or `[[threadgroup(n)]]` region. Such an object is merged, so
-    /// it is never typed. One work unit per interned set and per root of one that holds null.
+    /// root and a threadgroup object, a `[[threadgroup(n)]]` region or a cell of the imageblock,
+    /// the arena's last region. Such an object is merged, so it is never typed. One work unit per
+    /// interned set and per root of one that holds null.
     fn threadgroup_may_be_null(&self, m: &mut Meter) -> Result<bool, Error> {
         for roots in self.prov.sets.iter() {
             m.tick(1)?;
@@ -2491,7 +2499,7 @@ impl Planner<'_> {
             }
             for r in roots {
                 m.tick(1)?;
-                if self.in_threadgroup_memory(*r) {
+                if self.in_threadgroup_memory(*r) || imageblock_cell(self.e, *r) {
                     return Ok(true);
                 }
             }
@@ -2666,11 +2674,12 @@ impl Planner<'_> {
                     return Err(Unsupported::not_representable(Feature::HandleAsPointer).into())
                 }
                 // An imageblock cell pointer is an offset into the threadgroup arena, where the
-                // imageblock is the last region: only `air.imageblock_data` makes one. Any other
-                // (an implicit imageblock's parameter) is tile shading's when the entry has an
-                // implicit imageblock.
+                // imageblock is the last region: only `air.imageblock_data` makes one, and a
+                // pointer that may be null is null at 0. Any other (an implicit imageblock's
+                // parameter) is tile shading's when the entry has an implicit imageblock.
                 (_, AddrSpace::ThreadgroupImageblock) => {
-                    if !roots.iter().all(|r| imageblock_cell(self.e, *r)) {
+                    let cell = |r: &Root| *r == Root::Null || imageblock_cell(self.e, *r);
+                    if !roots.iter().all(cell) {
                         let refusal = if self.tile_shading() {
                             Unsupported::not_implemented(Feature::TileShading)
                         } else {
@@ -2727,6 +2736,11 @@ impl Planner<'_> {
                         Some(&i) => Repr::ConstPtr(ConstForm::Private(i)),
                         None => Repr::PrivPtr(PrivForm::Arena),
                     },
+                    // A table of handles or buffers is in no memory: no one offset names an element
+                    // of it or a place in the arena.
+                    _ if roots.iter().any(|r| self.prov.abi.table(*r)) => {
+                        return Err(Unsupported::not_representable(Feature::HandleAsPointer).into())
+                    }
                     _ => Repr::PrivPtr(PrivForm::Arena),
                 },
                 (_, AddrSpace::Device | AddrSpace::Constant) => {
@@ -2752,7 +2766,8 @@ impl Planner<'_> {
             if let Some(slot) = repr.get_mut(v.index()) {
                 *slot = Some(r);
             }
-            if let (Repr::BufPtr { .. }, Shape::Strided { base, strides }) = (r, f.shape) {
+            let untyped = matches!(r, Repr::BufPtr { .. } | Repr::PrivPtr(PrivForm::Arena));
+            if let (true, Shape::Strided { base, strides }) = (untyped, f.shape) {
                 grow(&mut strided, 1, m)?;
                 strided.push((v, base, strides));
             }

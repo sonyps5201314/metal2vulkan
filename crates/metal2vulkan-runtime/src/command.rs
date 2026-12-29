@@ -4,6 +4,7 @@
 use crate::agreed::Late;
 use crate::alias::{Aliased, Marks, Placement, Use};
 use crate::blit::CopyRun;
+use crate::bound::Size;
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::capture::{self, ByAddress};
 use crate::coherence::{self, Ranges};
@@ -21,16 +22,18 @@ use crate::fault::{Binds, DeviceFault};
 use crate::fence::Fences;
 use crate::handed::{Handed, Noted};
 use crate::hazard::{Access, Hazards, Marked};
-use crate::indirect::IndirectCommandBuffer;
+use crate::indirect::{IndirectCommandBuffer, IndirectCommandType};
 use crate::joined::{OpenPass, Uses};
 use crate::kept::{empty, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
+use crate::later::Later;
+use crate::loops::Loops;
 use crate::memory::{Block, BlockId};
 use crate::over::{self, Outside, Overs, Reached, Through};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
 use crate::queue::QueueInner;
 use crate::record::{self, Reach, Recorder};
 use crate::render::RenderPipelineState;
-use crate::render_encoder::InlineBarriers;
+use crate::render_encoder::{Chosen, InlineBarriers};
 use crate::ring::{Placed, Reserved, Writes};
 use crate::sampler::SamplerState;
 use crate::texture::{Attachment, Image, Texture, TextureInner, TextureObject};
@@ -104,6 +107,20 @@ pub enum CommandBufferStatus {
     Completed,
     /// `MTLCommandBufferStatusError`, with [`CommandBuffer::error`].
     Error,
+}
+
+/// No Metal counterpart: an execution of an indirect command buffer's commands that was refused as it
+/// was recorded, behind its call, which had answered `Ok`
+/// ([`CommandBuffer::take_refused_executions`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RefusedExecution {
+    /// The `commandTypes` of its indirect command buffer
+    /// ([`IndirectCommandBufferDescriptor::command_types`](crate::IndirectCommandBufferDescriptor::command_types)):
+    /// of draws, of mesh draws or of dispatches alone, as one buffer holds one of the three.
+    pub command_types: IndirectCommandType,
+    /// Why, as the call would have answered it.
+    pub error: Error,
 }
 
 /// `MTLCommandBufferError`, the part this runtime reports.
@@ -242,7 +259,7 @@ pub(crate) struct CbInner {
     /// The errors of the executions of dispatches left (`crate::deferred`) that were refused as
     /// they were recorded, in order, until [`CommandBuffer::take_refused_executions`] takes them:
     /// made at the first, so one with none allocates nothing and takes no lock for them.
-    refused_executions: OnceLock<Box<Mutex<Vec<Error>>>>,
+    refused_executions: OnceLock<Box<Mutex<Vec<RefusedExecution>>>>,
 }
 
 pub(crate) struct CbState {
@@ -383,6 +400,9 @@ pub(crate) struct Building {
     /// The rendering the last render encoder's end left open, which the next command ends
     /// ([`settle_pass`](Self::settle_pass)).
     pub(crate) open_pass: Option<OpenPass>,
+    /// A rendering may be open or images may wait in the feedback layout, with no render encoder
+    /// open: what the next command settles ([`settle_pass`](Self::settle_pass)).
+    pub(crate) unsettled: bool,
     /// The copies recorded ahead of the current segment's commands ([`Segment::ahead`]), none
     /// while it has none.
     pub(crate) ahead: Option<CopyRun>,
@@ -412,9 +432,16 @@ pub(crate) struct Building {
     /// What the current segment's commands wrote since the last barrier that ordered every
     /// earlier command before every later one ([`order`](Self::order)).
     unordered: Unordered,
-    /// The compute pipeline bound in the current segment's command buffer; set 1 is bound at the
-    /// compute bind point with the first ([`bind_compute`](Self::bind_compute)).
-    bound: Option<vk::Pipeline>,
+    /// The images its passes left in the feedback layout: none once a command buffer ends
+    /// ([`close`](Self::close)).
+    loops: Loops,
+    /// The compute pipeline bound in the current segment's command buffer
+    /// ([`bind_compute`](Self::bind_compute)).
+    pub(crate) bound: Option<vk::Pipeline>,
+    /// The size of set 0 in that pipeline's layout, and whether set 1 is bound at the compute bind
+    /// point with the layout of that size.
+    sized: Option<Size>,
+    arrays: bool,
     /// The set of set 0 written last, and whether the current segment's command buffer has it
     /// bound at the compute bind point (`crate::bound`).
     views: crate::bound::Held,
@@ -440,6 +467,8 @@ pub(crate) struct Building {
     /// dynamic strides undefined (Vulkan's dynamic state). Vulkan keeps a binding across
     /// renderings and pipeline binds of one command buffer.
     vertex: Vec<(u32, vk::Buffer, u64, Option<u64>)>,
+    /// A binding of `vertex` may hold a stride.
+    strided: bool,
     /// How often `vertex` changed: while it stands, the bindings an encoder's last draw bound are
     /// the ones held ([`LastDraw::vertex`]).
     vertex_changes: u64,
@@ -453,6 +482,9 @@ pub(crate) struct Building {
     /// none, so that a draw that restarts at its type's all ones binds its buffer again and looks
     /// at nothing more than it does where no index is ever set.
     restarting: Option<((vk::Buffer, u64, vk::IndexType), u32)>,
+    /// Whether the current segment's command buffer bound an index buffer, for a draw or for an
+    /// execution ([`first_index`](Self::first_index)).
+    indexed: bool,
     /// For the device tests: each restart index set, in order.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     restarts: Vec<u32>,
@@ -506,12 +538,12 @@ pub(crate) struct Building {
     /// The indirect command buffers its commands use, until its commit, whose upload writes what
     /// the CPU set of their commands (`crate::encoded`).
     commands: Vec<IndirectCommandBuffer>,
+    /// The buffers of draws whose pipeline states a function of it may choose, or that it executed
+    /// with chosen ones (`crate::render_encoder`).
+    pub(crate) chosen: Vec<Chosen>,
     /// The executions of indirect command buffers its commit records, in order
     /// (`crate::deferred`).
     deferred: VecDeque<Deferred>,
-    /// The depth textures whose making's clear to 0 its passes clear past, until its commit
-    /// (`TextureInner::clears_depth_apart`).
-    pub(crate) depths_cleared: Vec<Texture>,
 }
 
 /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
@@ -542,6 +574,8 @@ pub(crate) struct Again {
     /// ([`Building::overs_after_again`]): the segment, and the state of its [`over::Overs`]
     /// ([`over::Overs::changes()`]).
     pub(crate) overs: Option<(usize, u64)>,
+    /// The buffer slots (bit `i` slot `i`) that hold another buffer since the dispatch both are of.
+    pub(crate) moved: u32,
     /// The held set of set 0 begins with the dispatch's descriptors ([`Building::bind_views`]).
     pub(crate) views: bool,
 }
@@ -578,17 +612,21 @@ impl Pushed {
             self.write_prefix(push);
             return Some(0..push.len());
         }
-        // The sixteens that are alike at each end: most draws that fill their push bytes again
-        // change few words of them, or none.
-        let alike = |at: usize| self.bytes[at..].first_chunk::<16>() == push[at..].first_chunk();
-        let (mut first, mut end) = (0, push.len());
-        while end - first >= 16 && alike(first) {
-            first += 16;
-        }
-        while end - first >= 16 && alike(end - 16) {
-            end -= 16;
-        }
-        self.draw_range_in(push, first..end)
+        // The sixteens that are alike at each end, and what follows the last whole one: most draws
+        // that fill their push bytes again change few words of them, or none.
+        let (held, held_rest) = self.bytes[..push.len()].as_chunks::<16>();
+        let (new, new_rest) = push.as_chunks::<16>();
+        let mut sixteens = held.iter().zip(new);
+        let first = sixteens.position(|(held, new)| held != new);
+        let first = first.unwrap_or(new.len());
+        // Of the ones after the first that differs.
+        let last = sixteens.rposition(|(held, new)| held != new);
+        let end = match (held_rest == new_rest, last) {
+            (false, _) => push.len(),
+            (true, Some(last)) => (first + last + 2) * 16,
+            (true, None) => (first + 1).min(new.len()) * 16,
+        };
+        self.draw_range_in(push, first * 16..end)
     }
 
     /// [`draw_range`](Self::draw_range) of a `push` as long as the last one that differs from the
@@ -686,6 +724,7 @@ pub(crate) struct Standing {
     pub(crate) index: Option<(vk::Buffer, u64, vk::IndexType)>,
     pub(crate) vertex: Vec<(u32, vk::Buffer, u64, Option<u64>)>,
     pub(crate) unordered: crate::unordered::Standing,
+    pub(crate) loops: Vec<(vk::Image, bool, bool)>,
     pub(crate) dynamic: crate::dynamic::Held,
     pub(crate) numbers: (u64, u64),
     pub(crate) kept: [usize; 11],
@@ -729,6 +768,9 @@ pub(crate) struct Gpu {
     /// textures a `useHeap:` found not yet moved ([`Building::reads_unmoved`]), kept until the
     /// command buffer retires.
     pub(crate) images: Vec<Arc<Image>>,
+    /// The depth images whose making's clear to 0 its passes clear past, each in a rendering of its
+    /// own (`TextureInner::clears_depth_apart`): of a texture it keeps.
+    pub(crate) depths_cleared: Vec<Arc<Image>>,
     /// The fences its encoders wait on and update: the submit thread orders it after another
     /// queue's command buffer it holds that updates one it waits on (`crate::fence`).
     pub(crate) fences: Fences,
@@ -766,6 +808,9 @@ pub(crate) struct Gpu {
     /// A command of it may write through something other than its bound slots
     /// ([`CommandBuffer::writes_unbound`]), so any Managed buffer's device copy (`crate::agreed`).
     pub(crate) writes_unbound: bool,
+    /// What its segments recorded behind its commit used (`crate::later`), each its own: they go
+    /// back with it.
+    pub(crate) parts: Vec<Gpu>,
 }
 
 /// What a retired command buffer gives back to its device once its handlers returned.
@@ -775,6 +820,7 @@ struct Used {
     queries: Queries,
     sets: crate::bound::Sets,
     input_sets: crate::bound::Sets,
+    parts: Vec<Used>,
 }
 
 impl Used {
@@ -786,6 +832,9 @@ impl Used {
         self.queries.give_back(core);
         self.sets.give_back(core, &core.buffer_sets);
         self.input_sets.give_back(core, &core.input_sets);
+        for part in self.parts {
+            part.give_back(core);
+        }
     }
 }
 
@@ -819,6 +868,7 @@ impl Gpu {
             managed_imaged,
             copy_in_only,
             images,
+            depths_cleared,
             fences,
             executed,
             queries,
@@ -829,10 +879,13 @@ impl Gpu {
             unbound,
             late,
             writes_unbound,
+            // Taken as it retires, before this ([`retire`]).
+            parts: _,
         } = self;
         empty(segments, SEGMENTS_KEPT);
         empty(managed_imaged, KEPT_BOUND);
         empty(images, KEPT_BOUND);
+        empty(depths_cleared, KEPT_BOUND);
         fences.clear();
         empty(executed, EXECUTIONS_KEPT);
         kept.clear();
@@ -848,7 +901,31 @@ impl Gpu {
             queries: std::mem::take(queries),
             sets: std::mem::take(sets),
             input_sets: std::mem::take(input_sets),
+            parts: Vec::new(),
         }
+    }
+
+    /// What it and its [`parts`](Self::parts) reach of Shared memory.
+    pub(crate) fn reaches(&self) -> impl Iterator<Item = &Arc<Ranges>> {
+        std::iter::once(self)
+            .chain(&self.parts)
+            .filter_map(|gpu| gpu.coherence.as_ref()?.reach.as_ref())
+    }
+
+    /// Puts the segments of `part`, recorded behind the commit, in the place of segment `at`, left
+    /// for them (`crate::later`), and keeps the rest of it until this retires. With none, the segment
+    /// stays, empty.
+    pub(crate) fn fill_later(&mut self, at: usize, part: Option<Box<Gpu>>) {
+        self.segments[at].later = None;
+        let Some(mut part) = part else {
+            return;
+        };
+        self.segments.splice(at..=at, part.segments.drain(..));
+        self.managed_imaged.append(&mut part.managed_imaged);
+        self.depths_cleared.append(&mut part.depths_cleared);
+        self.invalid_resource |= part.invalid_resource;
+        self.writes_unbound |= part.writes_unbound;
+        self.parts.push(*part);
     }
 
     /// Nothing for the GPU: no segment holds commands, a wait or a signal. Such a command buffer
@@ -861,6 +938,7 @@ impl Gpu {
                 && segment.binary_waits.is_empty()
                 && segment.signals.is_empty()
                 && segment.binary.is_empty()
+                && segment.later.is_none()
         })
     }
 
@@ -952,10 +1030,8 @@ pub(crate) struct Segment {
     /// The calls recorded in it with their function's plain pipeline and its words twin: staged,
     /// each is left the one to run (`crate::either`).
     pub(crate) either: Vec<Either>,
-    /// One of its commands copies into a texture with a depth aspect
-    /// ([`Building::copies_into`]): it shares no submit info with a command buffer before it
-    /// (`crate::submit::infos`).
-    pub(crate) depth_copied: bool,
+    /// Its commands are still to be recorded, once the submit thread reaches it (`crate::later`).
+    pub(crate) later: Option<Box<Later>>,
 }
 
 #[derive(Default)]
@@ -1091,6 +1167,7 @@ impl CommandBuffer {
                         draws_again: 0,
                         reads_unbound: false,
                         open_pass: None,
+                        unsettled: false,
                         ahead: None,
                         uses: Uses::default(),
                         gpu,
@@ -1100,7 +1177,10 @@ impl CommandBuffer {
                         stamps: None,
                         owed: None,
                         unordered: Unordered::default(),
+                        loops: Loops::default(),
                         bound: None,
+                        sized: None,
+                        arrays: false,
                         views: crate::bound::Held::default(),
                         again: Again::default(),
                         drawn: None,
@@ -1109,10 +1189,12 @@ impl CommandBuffer {
                         pushed: Pushed::default(),
                         host_written: false,
                         vertex: Vec::new(),
+                        strided: false,
                         vertex_changes: 0,
                         last_draw: LastDraw::default(),
                         index: None,
                         restarting: None,
+                        indexed: false,
                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                         restarts: Vec::new(),
                         index_kept: None,
@@ -1131,8 +1213,8 @@ impl CommandBuffer {
                         uncommitted: None,
                         queue: number,
                         commands: Vec::new(),
+                        chosen: Vec::new(),
                         deferred: VecDeque::new(),
-                        depths_cleared: Vec::new(),
                     })),
                     ended: None,
                     times: Times::default(),
@@ -1154,13 +1236,61 @@ impl CommandBuffer {
         }
     }
 
+    /// One of the runtime's own, recorded into `gpu` (`QueueInner::aside`): no timestamps are
+    /// taken for it, nor is it counted as one without.
+    pub(crate) fn aside(queue: Arc<QueueInner>, device: Device, gpu: Box<Gpu>) -> CommandBuffer {
+        let made = CommandBuffer::new(queue, device, gpu, false);
+        if let Some(building) = &mut made.state().building {
+            building.started = true;
+        }
+        made
+    }
+
+    /// Ends the commands of one of the runtime's own ([`aside`](Self::aside)) and answers what they
+    /// hold, or `None` for none.
+    ///
+    /// Err: [`Error::Vulkan`] where they do not end.
+    pub(crate) fn finish_aside(self, core: &Core) -> Result<Option<Box<Gpu>>, Error> {
+        let taken = self.state().building.take();
+        let Some(mut building) = taken else {
+            return Ok(None);
+        };
+        building.reach();
+        let ended = building.finish();
+        if ended.is_err() || building.gpu.is_empty() {
+            // Its drop gives back what it took.
+            self.state().building = Some(building);
+            return ended.map(|()| None);
+        }
+        building.list_handed();
+        building.wrote_named();
+        core.counters.add(&mut building.tally);
+        core.submit_calls.committed(building.gpu.recorder.is_some());
+        Ok(Some(building.gpu))
+    }
+
     fn state(&self) -> MutexGuard<'_, CbState> {
         lock(&self.inner.state)
     }
 
+    /// Its recording broke off, of `error`, past the call that found it: the commit answers a
+    /// Vulkan error of it.
+    pub(crate) fn fails(&self, error: &Error) {
+        let result = match error {
+            Error::Vulkan { result, .. } => *result,
+            _ => vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        };
+        if let Some(building) = &mut self.state().building {
+            building.end_error.get_or_insert(result);
+        }
+    }
+
     /// Runs `f` on what is being recorded. Err: [`Refusal::Committed`];
     /// [`Refusal::EncoderOpen`].
-    fn building<R>(&self, f: impl FnOnce(&mut Building) -> Result<R, Error>) -> Result<R, Error> {
+    pub(crate) fn building<R>(
+        &self,
+        f: impl FnOnce(&mut Building) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let mut state = self.state();
         f(state.open()?)
     }
@@ -1426,11 +1556,11 @@ impl CommandBuffer {
     /// `vkQueueSubmit2`. In the handler the command buffer's status is
     /// [`CommandBufferStatus::Scheduled`] and its kernel times are set, and it runs before the
     /// command buffer's completed handlers. It holds no submission back, so the command buffer's
-    /// work may already run on the GPU, as on Metal. A queue's handlers, of every kind, run one at a
+    /// work may already run on the GPU, as on Metal. A queue's scheduled and completed handlers run one at a
     /// time, in the order their command buffers are scheduled and complete, and one that does not
     /// return holds back its own queue's alone.
     ///
-    /// A handler, of any kind, may make every call a program makes elsewhere, a commit and an
+    /// It may make every call a program makes elsewhere, as a completed one may, a commit and an
     /// upload among them, as on Metal. It may wait for what another queue does. What it cannot wait
     /// for is what its own queue does only once it returned, a completion of its queue's or a later
     /// handler: Metal's wait never returns, the runtime's own is [`Refusal::WaitOnOwnThread`], and
@@ -1454,19 +1584,28 @@ impl CommandBuffer {
         Ok(())
     }
 
-    /// Runs after the last segment has passed `vkQueueSubmit2`.
+    /// Runs on the submit thread, as soon as the last segment has passed `vkQueueSubmit2`.
     /// A consumer can then commit a read on another queue, in the handler or elsewhere. All queues
     /// submit to the device's one Vulkan queue and each segment ends with a global barrier.
     /// A scheduled buffer can still be held for room. This hook has no Metal counterpart.
     ///
-    /// Handlers run in registration order, after the scheduled handlers and before completion
-    /// handlers, with no runtime lock held. A buffer with no GPU work runs them at scheduling.
+    /// Handlers run in registration order, before the command buffer's completed handlers, with no
+    /// runtime lock held, and behind no other handler: one of the queue's that stays holds back none
+    /// of them. So the command buffer's own scheduled handlers may run before them, beside them or
+    /// after them, and its status may still read [`CommandBufferStatus::Committed`]. A buffer with
+    /// no GPU work runs them as the submit thread reaches it, or as the group its queue holds goes.
     /// A buffer that ends before submission, including one abandoned partway through, drops
     /// them uncalled before the completed handlers run. Submission does not imply completion
     /// or success.
     ///
-    /// What a handler may wait for is as for
-    /// [`add_scheduled_handler`](Self::add_scheduled_handler).
+    /// Nothing of any queue of the device is submitted before the handler returns, so it does
+    /// little: it signals, it wakes a thread, it commits. It may commit to any queue. It waits for
+    /// nothing: a call of the device's that would wait, here for another queue's work too, is
+    /// [`Refusal::WaitOnOwnThread`], and one that has nothing to wait for answers as elsewhere. An
+    /// upload, or a commit that takes one, waits only where the uploads not yet submitted are full.
+    /// A wait outside the runtime for what a submission brings never returns.
+    /// [`Device::quiesce`](crate::Device::quiesce) answers false in it, and a device whose last
+    /// handle drops in it ends once the handler returns.
     ///
     /// Err: [`Refusal::Committed`].
     pub fn add_submitted_handler(
@@ -1480,7 +1619,7 @@ impl CommandBuffer {
 
     /// `addCompletedHandler:`: runs once the command buffer has
     /// completed or ended, after its scheduled and any submitted handlers, one at a time with every
-    /// handler of its queue, in the queue's order. A wait of the runtime's in one for what has not
+    /// scheduled and completed handler of its queue, in the queue's order. A wait of the runtime's in one for what has not
     /// yet completed is [`Refusal::WaitOnOwnThread`], whichever queue's it is, and one already met
     /// answers at once. The runtime cannot see a lock or a semaphore of the program's own: a handler
     /// that waits there for a later handler of its own queue, or for the completion of a command
@@ -1594,30 +1733,33 @@ impl CommandBuffer {
         })
     }
 
-    /// Keeps `error`, which refused an execution of dispatches left (`crate::deferred`).
-    pub(crate) fn refused_execution(&self, error: Error) {
-        lock(self.inner.refused_executions.get_or_init(Box::default)).push(error);
+    /// Keeps `refused`, an execution of dispatches left (`crate::deferred`).
+    pub(crate) fn refused_execution(&self, refused: RefusedExecution) {
+        self.inner.refused_execution(refused);
     }
 
-    /// No Metal counterpart: why each execution of dispatches was refused that was recorded behind
-    /// its call, with what its commands held by then
-    /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)), in
-    /// the order of the calls. The call had answered `Ok`. It is what the call would have answered
-    /// of the same commands
+    /// No Metal counterpart: each execution of an indirect command buffer's commands that was
+    /// refused as it was recorded behind its call, with what its commands held by then, and why: of
+    /// dispatches at the commit
+    /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)), and
+    /// of commands that only the GPU could name once it had written them
+    /// ([`Metrics::indirect_state_trips`](crate::Metrics::indirect_state_trips)). The call had answered
+    /// `Ok`. The error is what the call would have answered of the same commands
     /// ([`execute_commands_in_buffer`](crate::ComputeCommandEncoder::execute_commands_in_buffer)):
     /// what Metal refuses ([`Error::Refused`]), what the runtime or the device does not run
     /// ([`Error::Unsupported`], [`Error::Limit`]), or what the translator refuses
     /// ([`Error::Translation`]). None of such an execution's commands runs, and everything else of
-    /// the command buffer does.
+    /// the command buffer does: it completes, and its own error is not of them.
     ///
-    /// Read once [`commit`](Self::commit) returned, on any thread. Each error is answered once, so
-    /// a second call answers none. A consumer that never calls it loses nothing else: the command
+    /// Read on any thread, once the command buffer has completed: those refused at the commit are
+    /// there as [`commit`](Self::commit) returns, ahead of the others, which come as the GPU goes on.
+    /// Each is answered once, so a second call answers none. A consumer that never calls it loses nothing else: the command
     /// buffer runs, completes and is given back the same. The command buffer holds the errors, at
     /// most one for each such execution, until the call takes them or its last handle goes. The
     /// metrics count them too
     /// ([`Metrics::indirect_refused_executions`](crate::Metrics::indirect_refused_executions),
     /// [`Metrics::indirect_unsupported_executions`](crate::Metrics::indirect_unsupported_executions)).
-    pub fn take_refused_executions(&self) -> Vec<Error> {
+    pub fn take_refused_executions(&self) -> Vec<RefusedExecution> {
         (self.inner.refused_executions.get())
             .map_or_else(Vec::new, |errors| std::mem::take(&mut *lock(errors)))
     }
@@ -1763,7 +1905,6 @@ impl CommandBuffer {
             stamps,
             presents,
             acquires,
-            depths_cleared,
             ..
         } = *building;
         if started && stamps.is_none() {
@@ -1775,14 +1916,12 @@ impl CommandBuffer {
         for (drawable, _, generation) in &presents {
             drawable.presented(*generation);
         }
-        for texture in &depths_cleared {
-            TextureObject::object(texture).depth_cleared();
-        }
         let seq = work.seq();
         // What is given back from now waits for this command buffer where it may reach past what
         // it keeps (`crate::reaching`).
         core.pool
             .committed(seq, gpu.unbound, state.times.kernel_start);
+        core.submit_calls.committed(gpu.recorder.is_some());
         let pending = Pending {
             seq,
             next: 0,
@@ -1799,8 +1938,8 @@ impl CommandBuffer {
         state.status = CommandBufferStatus::Committed;
         // Where the Shared type is not host-coherent, what it may write is settled before the host
         // sees its progress (`crate::coherence`).
-        if let (Some(held), Some(coherence)) = (&pending.gpu.coherence, &core.coherence) {
-            if let Some(reach) = &held.reach {
+        if let Some(coherence) = &core.coherence {
+            for reach in pending.gpu.reaches() {
                 coherence.committed(reach, Arc::as_ptr(&self.inner) as usize);
             }
         }
@@ -1814,7 +1953,7 @@ impl CommandBuffer {
         drop(state);
         // The textures' handles of the device go while the command buffer's own lives, so none of
         // them is the last; the command buffer keeps the textures without one.
-        drop((presents, acquires, depths_cleared));
+        drop((presents, acquires));
         // Where it is the last handle, the device ends below, once no lock is held.
         let last = device.release();
         // One ended while enqueued retires behind its queue's work held or in flight. On a lost
@@ -1847,11 +1986,12 @@ impl CommandBuffer {
     /// scheduled handlers, before this returns. It sends nothing: a command buffer held in a group
     /// or for room is scheduled already, and one that presents a drawable
     /// ([`present_drawable`](Self::present_drawable)) is scheduled once its submission has passed
-    /// `vkQueueSubmit2`. In a handler of another queue, or a listener, it waits as elsewhere.
+    /// `vkQueueSubmit2`. In a scheduled or a completed handler of another queue, or a listener, it
+    /// waits as elsewhere.
     ///
     /// Err: [`Refusal::WaitOnOwnThread`] in a handler of its own queue where its scheduled handlers
     /// have not run, its own among them: they run once that handler returned, and Metal's call
-    /// never returns.
+    /// never returns; and there in any submitted handler of the device's.
     pub fn wait_until_scheduled(&self) -> Result<(), Error> {
         let ran = |state: &CbState| {
             let status = state.status;
@@ -1864,7 +2004,7 @@ impl CommandBuffer {
         if ran(&self.state()) {
             return Ok(());
         }
-        if complete::inside_one_of(&self.inner.queue) {
+        if complete::inside_one_of(&self.inner.queue) || self.on_submit_thread() {
             return Err(Error::Refused(Refusal::WaitOnOwnThread));
         }
         complete::waits_inside();
@@ -1886,7 +2026,8 @@ impl CommandBuffer {
     /// [`CommandQueue::send_now`](crate::CommandQueue::send_now) sends it. In a handler of its own
     /// queue: at once for one completed or ended, its own handler's command buffer among them,
     /// where Metal's call never returns (Metal's wait is for the command buffer's completion
-    /// handlers too, the one it is called from among them). Elsewhere, a handler of another queue
+    /// handlers too, the one it is called from among them); so in a submitted handler of any queue
+    /// of the device's. Elsewhere, a scheduled or a completed handler of another queue
     /// and a listener included, it waits for the command buffer's completed handlers to return, as
     /// Metal's does: on an Apple M3 Max (macOS 27.0.1), a thread that held a lock across the commit
     /// and `waitUntilCompleted`, with the command buffer's completed handler taking that lock, did
@@ -1894,10 +2035,10 @@ impl CommandBuffer {
     /// ms. A handler of its queue that runs before them and waits for a lock this call's thread
     /// holds never lets the call return.
     ///
-    /// Err: [`Refusal::WaitOnOwnThread`] in a handler of its own queue for one not yet completed or
-    /// ended, which it is once that handler returned.
+    /// Err: [`Refusal::WaitOnOwnThread`] in a handler of its own queue, or a submitted handler of
+    /// the device's, for one not yet completed or ended, which it is once that handler returned.
     pub fn wait_until_completed(&self) -> Result<(), Error> {
-        if complete::inside_one_of(&self.inner.queue) {
+        if complete::inside_one_of(&self.inner.queue) || self.on_submit_thread() {
             return match self.status() {
                 CommandBufferStatus::Completed | CommandBufferStatus::Error => Ok(()),
                 _ => Err(Error::Refused(Refusal::WaitOnOwnThread)),
@@ -1919,6 +2060,11 @@ impl CommandBuffer {
             state.completion_waiters -= 1;
         }
         Ok(())
+    }
+
+    /// Whether this thread is its device's submit thread, in a submitted handler.
+    fn on_submit_thread(&self) -> bool {
+        (self.inner.queue.core()).is_some_and(|core| crate::device::on_submit_thread(&core))
     }
 
     /// Before a host wait for it: where the command buffer is committed and not yet submitted,
@@ -2375,11 +2521,6 @@ impl Building {
         }
     }
 
-    /// The current segment's next command copies into `texture`, whose image is its own.
-    pub(crate) fn copies_into(&mut self, texture: &Texture) {
-        self.last().depth_copied |= TextureObject::object(texture).holds_depth();
-    }
-
     pub(crate) fn last(&mut self) -> &mut Segment {
         let segments = &mut self.gpu.segments;
         let last = segments.len() - 1;
@@ -2519,7 +2660,11 @@ impl Building {
         }
         let recorder = match self.gpu.recorder.take() {
             Some(recorder) => recorder,
-            None => core.recorders.take(core)?,
+            None => {
+                let recorder = core.recorders.take(core)?;
+                core.submit_calls.records();
+                recorder
+            }
         };
         self.gpu.recorder.insert(recorder).next(core)
     }
@@ -2582,15 +2727,19 @@ impl Building {
 
     fn forget_bindings(&mut self) {
         self.bound = None;
+        self.sized = None;
+        self.arrays = false;
         self.views.unbound();
         self.drawn = None;
         self.looped = None;
         self.planes = [false; 2];
         self.pushes_lost();
         self.vertex.clear();
+        self.strided = false;
         self.vertex_changes += 1;
         self.index = None;
         self.restarting = None;
+        self.indexed = false;
         self.gpu.dynamic.forget();
     }
 
@@ -2607,7 +2756,25 @@ impl Building {
         moves: &[vk::ImageMemoryBarrier2<'static>],
         end: Option<Pair>,
     ) -> Result<(), Error> {
+        // The images left in the feedback layout go home in the end barrier. None is a drawable's,
+        // whose move it may hold too: a swapchain's image is never in that layout.
+        let homes = match self.loops.wait() {
+            true => self.loops.home(),
+            false => Vec::new(),
+        };
+        let all;
+        let moves = match homes.is_empty() {
+            true => moves,
+            false => {
+                all = [moves, homes.as_slice()].concat();
+                all.as_slice()
+            }
+        };
         self.settle_pass();
+        debug_assert!(
+            !self.loops.unread(),
+            "an image left in the feedback layout as its command buffer ends"
+        );
         let core = Arc::clone(self.device.core());
         match self.last().command {
             Some(command) => {
@@ -2697,6 +2864,11 @@ impl Building {
     /// ([`list_handed`](Self::list_handed)).
     fn split(&mut self) -> Result<(), Error> {
         self.resume();
+        // A render encoder's pass begins in the next one, for what its attachments ask of a heap:
+        // it finds there no image an earlier pass left in the feedback layout.
+        if self.loops.passing() {
+            self.loops_home();
+        }
         self.close(&[], None)?;
         self.advance_segment();
         Ok(())
@@ -2820,6 +2992,12 @@ impl Building {
         self.begins_segment();
         self.forget_bindings();
         ended
+    }
+
+    /// Leaves segment `at`, empty ([`leaves_segment`](Self::leaves_segment)), for what `later` records
+    /// once the submit thread reaches it (`crate::later`).
+    pub(crate) fn leave_later(&mut self, at: usize, later: Later) {
+        self.gpu.segments[at].later = Some(Box::new(later));
     }
 
     /// Leaves `execution` for the commit, in the order of the segments left.
@@ -3098,7 +3276,7 @@ impl Building {
             unsafe { buffer.copy_back(&core.device, command, 0, buffer.length()) };
         }
         // SAFETY: the command buffer records outside any render pass; no image moves.
-        unsafe { crate::blit::close(&core, self, command, &[], false) };
+        unsafe { crate::blit::close(&core, self, command, &[], None) };
         command
     }
 
@@ -3467,6 +3645,12 @@ impl Building {
         over
     }
 
+    /// A pass clears `image`'s depth past its making's clear to 0, in a rendering of its own
+    /// (`TextureInner::clears_depth_apart`); nothing where that clear is behind it.
+    pub(crate) fn clears_depth(&mut self, image: Option<&Arc<Image>>) {
+        self.gpu.depths_cleared.extend(image.cloned());
+    }
+
     /// Whether a heap placement of the device takes part (`crate::alias`): while none does, a
     /// command's uses look at no placement.
     pub(crate) fn aliased(&self) -> bool {
@@ -3517,7 +3701,27 @@ impl Building {
         if self.number() != number {
             self.heap_uses_moved(uses(declared));
         }
+        let copies = self.overs_taken(&linked, &moves);
+        self.record_overs(copies)?;
         self.record_moves(&moves)
+    }
+
+    /// The copies back of textures over heap buffers that go ahead of `moves`, those a command
+    /// whose uses of heap placements with links are `uses` owes in place
+    /// ([`alias_marks`](Self::alias_marks)): of those whose bytes a texture it writes takes
+    /// ([`Overs::taken`]). The caller records them ([`record_overs`](Self::record_overs)).
+    pub(crate) fn overs_taken(
+        &mut self,
+        uses: &[(&Arc<Placement>, Use)],
+        moves: &[vk::ImageMemoryBarrier2<'static>],
+    ) -> over::Copies {
+        if moves.is_empty() || !self.overs_ahead() {
+            return over::Copies::default();
+        }
+        let taken = (uses.iter())
+            .filter(|(_, how)| *how == Use::Write)
+            .filter_map(|(place, _)| place.texture_span());
+        self.last().overs.taken(taken)
     }
 
     /// Records `moves` ([`aliases`](Self::aliases)) before the next command, outside a rendering.
@@ -3564,6 +3768,30 @@ impl Building {
         Ok(())
     }
 
+    /// The images its passes left in the feedback layout.
+    pub(crate) fn loops(&mut self) -> &mut Loops {
+        &mut self.loops
+    }
+
+    /// [`loops`](Self::loops), to look at.
+    pub(crate) fn loops_held(&self) -> &Loops {
+        &self.loops
+    }
+
+    /// Before a command that may reach them there: the images its passes left in the feedback
+    /// layout go home, in one barrier that orders every earlier command before every later one,
+    /// which pays what is owed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn loops_home(&mut self) {
+        let homes = self.loops.home();
+        // Every one was left there by a pass of this command buffer (`close`).
+        let command = (self.last().command).expect("an image left in the command buffer recording");
+        self.owed = None;
+        self.hazards().restart(true);
+        self.order(command, &homes, Metric::OtherBarriers);
+    }
+
     /// The fences the encoders wait on and update.
     pub(crate) fn fences(&mut self) -> &mut Fences {
         &mut self.gpu.fences
@@ -3589,6 +3817,7 @@ impl Building {
             index: self.index,
             vertex: self.vertex.clone(),
             unordered: self.unordered.standing(),
+            loops: self.loops.standing(),
             dynamic: self.gpu.dynamic.standing(),
             numbers: (self.segment, self.number),
             kept: self.gpu.kept.counts(),
@@ -3599,6 +3828,20 @@ impl Building {
     /// A dispatch wrote memory the host may read: the segment's end barrier reaches the host.
     pub(crate) fn wrote_host(&mut self) {
         self.host_written = true;
+    }
+
+    /// For the device tests: whether [`wrote_host`](Self::wrote_host) was called since the last
+    /// barrier that reaches the host.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn wrote_host_for_test(&self) -> bool {
+        self.host_written
+    }
+
+    /// For the device tests: whether a command recorded so far counts block `id` as written
+    /// ([`CommandBuffer::wrote_block`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn wrote_block_for_test(&self, id: BlockId) -> bool {
+        self.gpu.kept.wrote_blocks.contains(id.0)
     }
 
     /// What it holds of Shared memory, where the device's Shared type is not host-coherent: a
@@ -3664,38 +3907,52 @@ impl Building {
     }
 
     /// Binds the compute pipeline `pipeline` into `command`, the current segment's command
-    /// buffer, where another or none is bound there; before the command buffer's first compute
-    /// pipeline, set 1 at the compute bind point, where it stays bound across the pipelines after
-    /// it, every pipeline's layout sharing it. Every compute pipeline a command buffer binds, a
-    /// program's or the runtime's own, is bound here, so no dispatch runs without set 1.
+    /// buffer, where another or none is bound there, and set 1 before the first of them that reads
+    /// it (`arrays`, `crate::pipeline::reads_arrays`), where it stays bound across the pipelines
+    /// after it. Sets bound with a layout whose set 0 has another `size` do not serve a pipeline
+    /// (Vulkan's pipeline layout compatibility: a set is compatible where every set before it is),
+    /// so behind a pipeline of another size each set is bound again, before the next pipeline or
+    /// dispatch that reads it. Every compute pipeline a command buffer binds, a program's or the
+    /// runtime's own, is bound here.
     ///
     /// # Safety
     ///
     /// `command` is the current segment's, recording outside any render pass; `pipeline` is a
-    /// compute pipeline of `core`'s layout, which the command buffer keeps until it retires.
+    /// compute pipeline of `core`'s layout of `size` ([`Core::kernel_layout`]), which the command
+    /// buffer keeps until it retires.
     pub(crate) unsafe fn bind_compute(
         &mut self,
         core: &Core,
         command: vk::CommandBuffer,
-        pipeline: vk::Pipeline,
+        (pipeline, size, arrays): (vk::Pipeline, Size, bool),
     ) {
+        if self.bound == Some(pipeline) {
+            // One pipeline is of one size.
+            debug_assert_eq!(self.sized, Some(size));
+            return;
+        }
         // SAFETY: by the caller; the layout and set 1 are the device's, set 1 of that layout and
         // update-after-bind.
         unsafe {
-            if self.bound.is_none() {
+            if self.sized != Some(size) {
+                self.sized = Some(size);
+                self.arrays = false;
+                self.views.unbound();
+                self.planes[0] = false;
+            }
+            if arrays && !self.arrays {
                 core.device.cmd_bind_descriptor_sets(
                     command,
                     vk::PipelineBindPoint::COMPUTE,
-                    core.layout,
+                    core.kernel_layout(size, false),
                     1,
                     &[core.arrays.set()],
                     &[],
                 );
+                self.arrays = true;
             }
-            if self.bound != Some(pipeline) {
-                core.device
-                    .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
-            }
+            core.device
+                .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
         }
         self.bound = Some(pipeline);
     }
@@ -3705,10 +3962,10 @@ impl Building {
     /// there: before the segment's first pipeline at that point that reads it
     /// (`crate::pipeline::reads_second_planes`), where it stays bound across the pipelines after
     /// it. Set 2 is made here where no texture made it yet (`Arrays::plane_set_made`), and bound
-    /// with the device's second layout (`Core::planes_layout`), whose sets 0 and 1 and push range
-    /// are its one layout's: Vulkan's pipeline layout compatibility then keeps it bound across the
-    /// binds of sets 0 and 1 and the pushes recorded with the one layout, and keeps those across
-    /// it.
+    /// with the device's second layout (`Core::planes_layout`), at the compute bind point the one of
+    /// the bound pipeline's size, whose sets 0 and 1 and push range are the first's: Vulkan's
+    /// pipeline layout compatibility then keeps it bound across the binds of sets 0 and 1 and the
+    /// pushes recorded with the first, and keeps those across it.
     ///
     /// Whether it bound set 2 now, which may leave a higher set bound before it unbound.
     ///
@@ -3742,6 +3999,10 @@ impl Building {
         let (Some(layout), Some(set)) = (core.planes_layout, set) else {
             return Ok(false);
         };
+        let layout = match self.sized {
+            Some(size) if point == vk::PipelineBindPoint::COMPUTE => core.kernel_layout(size, true),
+            _ => layout,
+        };
         // SAFETY: by the caller; the layout and set 2 are the device's, set 2 of that layout and
         // update-after-bind.
         unsafe {
@@ -3758,7 +4019,11 @@ impl Building {
     ///
     /// Err: [`Error::Vulkan`] where the device makes no pool.
     pub(crate) fn input_set(&mut self, core: &Core) -> Result<vk::DescriptorSet, Error> {
-        (self.gpu.input_sets.take(core, &core.input_sets)).map(|(set, _)| set)
+        (self
+            .gpu
+            .input_sets
+            .take(core, (&core.input_sets, Size::Whole)))
+        .map(|(set, _)| set)
     }
 
     /// The dynamic state the current command buffer holds.
@@ -3788,10 +4053,15 @@ impl Building {
         descriptors: &[crate::bound::Descriptor],
     ) -> Result<(), Error> {
         let same = self.again.views;
+        // The bound pipeline's.
+        let size = self.sized.unwrap_or(Size::Whole);
         // SAFETY: by the caller; the sets are the command buffer's.
         let written = unsafe {
-            self.views
-                .bind(core, (command, &mut self.gpu.sets), (descriptors, same))
+            self.views.bind(
+                core,
+                (command, &mut self.gpu.sets),
+                (descriptors, size, same),
+            )
         }?;
         self.again.views = true;
         self.tally.count(Metric::BoundDispatches);
@@ -3881,8 +4151,13 @@ impl Building {
         self.gpu.dynamic.forget();
     }
 
-    /// Every vertex binding the command buffer holds, as bound with no dynamic stride.
+    /// Every vertex binding the command buffer holds, as bound with no dynamic stride: nothing
+    /// changes where none has one, as in a program whose vertex descriptors hold their strides.
     fn forget_strides(&mut self) {
+        if !self.strided {
+            return;
+        }
+        self.strided = false;
         for (.., stride) in &mut self.vertex {
             *stride = None;
         }
@@ -3914,6 +4189,7 @@ impl Building {
                 true
             }
         };
+        self.strided |= stride.is_some();
         self.vertex_changes += u64::from(needed);
         needed
     }
@@ -3934,7 +4210,15 @@ impl Building {
     pub(crate) fn index_needed(&mut self, index: (vk::Buffer, u64, vk::IndexType)) -> bool {
         let needed = self.index != Some(index);
         self.index = Some(index);
+        self.indexed = true;
         needed
+    }
+
+    /// Whether the current command buffer has bound no index buffer yet. It has from now.
+    pub(crate) fn first_index(&mut self) -> bool {
+        let first = !self.indexed;
+        self.indexed = true;
+        first
     }
 
     /// Whether a draw whose strips restart at index `at` of `index`, a buffer, its offset and its
@@ -3947,6 +4231,7 @@ impl Building {
     ) -> [bool; 2] {
         let held = self.restarting.filter(|_| self.index.is_none());
         self.index = None;
+        self.indexed = true;
         self.restarting = Some((index, at));
         let bind = held.is_none_or(|(held, _)| held != index);
         let set = bind || held.is_none_or(|(_, held)| held != at);
@@ -4038,6 +4323,13 @@ impl Building {
         self.tally.count_by(metric, n);
     }
 
+    /// For the device tests: how many of `metric` its commands so far counted.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn counted_for_test(&self, metric: Metric) -> u64 {
+        let counts = self.tally.counts();
+        (counts.iter().find(|(at, _)| *at == metric as usize)).map_or(0, |(_, count)| *count)
+    }
+
     /// An encoder of `before`'s command buffer goes on in this one
     /// (`RenderCommandEncoder::continue_in`): the fences `before` waits on and updates and the
     /// blocks it keeps are this one's too, and, where the encoder's tables hold bytes in `before`'s
@@ -4083,6 +4375,14 @@ impl Building {
     ///   address and states the runtime resolves, which no encoder call named.
     pub(crate) fn reaches_unbound(&mut self) {
         self.gpu.unbound = true;
+    }
+
+    /// Commands recorded behind its commit may reach anything, for any use: what they take no
+    /// command so far names.
+    pub(crate) fn reaches_anything(&mut self) {
+        self.reaches_unbound();
+        self.note_reads_unbound();
+        self.note_writes_unbound();
     }
 
     /// Copies `bytes` into the parameter ring, returning their address.
@@ -4575,6 +4875,23 @@ impl Building {
         self.last().overs.before(reached, outside)
     }
 
+    /// Whether a command that reaches `reached`, and memory outside its resources as `outside`
+    /// says, owes none of the copies [`overs_owed`](Self::overs_owed) answers ([`Overs::stands`]).
+    pub(crate) fn overs_stand<'a>(
+        &self,
+        reached: impl Iterator<Item = (Reached<'a>, Access)>,
+        outside: Outside,
+    ) -> bool {
+        (self.gpu.segments.last()).is_some_and(|segment| segment.overs.stands(reached, outside))
+    }
+
+    /// While it is the same, a command that owed no copy of textures over buffers owes none: the
+    /// current segment, and what its commands did to them ([`Overs::changes`]).
+    pub(crate) fn overs_turn(&self) -> Option<(usize, u64)> {
+        let segments = &self.gpu.segments;
+        (segments.last()).map(|segment| (segments.len(), segment.overs.changes()))
+    }
+
     /// Whether a texture over a buffer in an image of its own that the current segment used has
     /// its image ahead of its buffer ([`Overs::ahead`]): while none has, a command's reads of
     /// buffers owe no copy.
@@ -4930,6 +5247,25 @@ impl Building {
         self.overs_after_anew(reached(), unbound);
     }
 
+    /// Ahead of [`overs_after_again`](Self::overs_after_again) for a command that differs from the
+    /// encoder's last in the buffers of some slots, with `reached` those it holds there: where
+    /// [`Again::overs`] holds, their writes are all it adds to the last one's.
+    pub(crate) fn overs_moved<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+    ) {
+        if !self.copies_over() {
+            return;
+        }
+        let (segment, left) = (self.gpu.segments.len(), self.again.overs);
+        let overs = &mut self.last().overs;
+        if left == Some((segment, overs.changes())) {
+            overs.after(reached, false);
+            let changes = overs.changes();
+            self.again.overs = Some((segment, changes));
+        }
+    }
+
     /// [`overs_after`](Self::overs_after), and what it left, for the encoder's next command
     /// ([`overs_after_again`](Self::overs_after_again)).
     #[inline(never)]
@@ -4979,6 +5315,11 @@ impl Building {
 }
 
 impl CbInner {
+    /// Keeps `error`, which refused an execution recorded behind its call.
+    pub(crate) fn refused_execution(&self, refused: RefusedExecution) {
+        lock(self.refused_executions.get_or_init(Box::default)).push(refused);
+    }
+
     /// Its tag ([`CommandBuffer::set_tag`]).
     pub(crate) fn tag(&self) -> u64 {
         self.tag.load(Relaxed)
@@ -5034,11 +5375,11 @@ impl CbInner {
 }
 
 thread_local! {
-    /// Whether this thread runs scheduled or submitted handlers ([`run_submit_handlers`]).
+    /// Whether this thread runs scheduled handlers ([`run_scheduled`]).
     static IN_SCHEDULED_HANDLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether this thread is inside a scheduled or submitted handler.
+/// Whether this thread is inside a scheduled handler.
 pub(crate) fn in_scheduled_handler() -> bool {
     IN_SCHEDULED_HANDLER.get()
 }
@@ -5049,7 +5390,9 @@ pub(crate) fn in_scheduled_handler() -> bool {
 /// behind that ([`Returned::release`]).
 pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) -> Returned {
     lock(&inner.state).status = CommandBufferStatus::Scheduled;
-    run_submit_handlers(Arc::clone(&inner), handlers);
+    let before = IN_SCHEDULED_HANDLER.replace(true);
+    run_handlers(Arc::clone(&inner), handlers);
+    IN_SCHEDULED_HANDLER.set(before);
     Returned::Scheduled(inner)
 }
 
@@ -5085,17 +5428,13 @@ impl Returned {
     }
 }
 
-/// Runs scheduled or submitted handlers, as [`run_scheduled`].
-pub(crate) fn run_submit_handlers(
-    inner: Arc<CbInner>,
-    handlers: impl IntoIterator<Item = Handler>,
-) {
-    let before = IN_SCHEDULED_HANDLER.replace(true);
+/// Runs `handlers` of a command buffer, in their order: its scheduled ones ([`run_scheduled`]), or
+/// its submitted ones, on the submit thread, once its last segment has passed `vkQueueSubmit2`.
+pub(crate) fn run_handlers(inner: Arc<CbInner>, handlers: impl IntoIterator<Item = Handler>) {
     let handle = CommandBuffer { inner };
     for handler in handlers {
         run_handler(|| handler(&handle));
     }
-    IN_SCHEDULED_HANDLER.set(before);
 }
 
 /// Runs a handler or a listener of the consumer's. A panic of it ends here, its message written by
@@ -5144,8 +5483,8 @@ pub(crate) fn retire(
     // completed: its status, a wait for it, its handlers (`crate::coherence`). Settled while it
     // still keeps every block they lie in; what it held of Shared memory goes here, so a `None`
     // is tested once.
-    if let Some(held) = &gpu.coherence {
-        if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
+    if let Some(coherence) = &core.coherence {
+        for reach in gpu.reaches() {
             coherence.settle(core, coherence::Point::Retirement, &reach.written);
             coherence.retired(reach);
         }
@@ -5193,7 +5532,11 @@ pub(crate) fn retire(
         }
         stages
     };
-    let used = gpu.clear();
+    let mut used = gpu.clear();
+    for mut part in gpu.parts.drain(..) {
+        used.parts.push(part.clear());
+        inner.queue.release(Box::new(part));
+    }
     inner.queue.release(gpu);
     // Its stages from its scheduling on, by the times it already holds and the host time its
     // handlers begin (`Metrics::scheduled_to_gpu_start` and the two after it): the part of the
@@ -5312,6 +5655,9 @@ impl Drop for CbInner {
             }
             let core = device.core();
             core.counters.add(&mut tally);
+            if gpu.recorder.is_some() && core.submit_calls.dropped() {
+                core.pool.nudge();
+            }
             gpu.clear().give_back(core);
             if let Some(pair) = stamps {
                 core.stamps.give_back(pair);

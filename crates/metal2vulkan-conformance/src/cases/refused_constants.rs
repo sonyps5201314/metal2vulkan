@@ -9,6 +9,9 @@
 //!   and one whose constant calls a routine on the way not taken.
 //! - `constants-converted-from-other-types`: floats made integers and halves, integers made floats,
 //!   within what the type holds and past it, and a comparison of two values below the normal ones.
+//! - `constants-of-sums-written-out`: sums that stop at the type's end, differences that stop at 0,
+//!   turned words and absolute values, each written out in plain arithmetic, of numbers and of
+//!   vectors: Metal's compiler makes one operation of each, and a kernel that reads them.
 //! - `constants-divided-by-zero`: quotients and remainders of vectors by a function constant that is
 //!   0, or that divides the least number by -1: a kernel that reads them only where the constant is
 //!   not 0, and one that reads the lanes other numbers divide. MSL states no fault for such a lane and
@@ -41,12 +44,16 @@
 //!   each compared with null and with another, optimized and not. None is read where it is null.
 //! - `places-of-one-table-compared`: a pointer that marks a place in a program's table, or in
 //!   memory its threads share, moved by loops and branches and only compared, optimized and not.
+//! - `structs-of-many-numbers-returned`: a struct of more than 256 numbers that a function returns by
+//!   value: read, one of two chosen, and passed on and returned with places replaced, optimized and
+//!   not.
 //!
 //! # Why this family is safe
 //!
 //! The kernels of `constants-metal-makes-no-function-with` are never run. The others are dispatches of
 //! eight threads, without a loop and each read and write inside its buffer, but for the sums over the
-//! constants, which take five rounds at most and one list's four nodes.
+//! constants, which take five rounds at most and one list's four nodes, and the kernels of
+//! `structs-of-many-numbers-returned`, which go over a struct's 40 members twice at most.
 
 use crate::case::{Abort, Handle};
 use crate::compute_pass::ComputeStep;
@@ -61,6 +68,7 @@ pub fn all() -> Vec<Scene> {
     vec![
         Scene::new("constants-metal-makes-no-function-with", constants),
         Scene::new("constants-converted-from-other-types", converted),
+        Scene::new("constants-of-sums-written-out", summed),
         Scene::new("constants-divided-by-zero", divided),
         Scene::new("addresses-of-constants", addresses),
         Scene::new("buffers-compared-and-never-read", compared),
@@ -75,6 +83,7 @@ pub fn all() -> Vec<Scene> {
         Scene::new("threadgroup-pointers-that-may-be-null", nulls)
             .announcing(&[Degradation::ThreadPointerBits]),
         Scene::new("places-of-one-table-compared", places),
+        Scene::new("structs-of-many-numbers-returned", returned),
     ]
 }
 
@@ -194,6 +203,31 @@ fn places(b: &mut Bench<'_>) {
     }
 }
 
+fn returned(b: &mut Bench<'_>) {
+    // Without optimization `rs_copied` holds four such structs in memory, and is past the size this
+    // project's runtime makes a stage of without a cache directory. `rs_looped` has no row: Metal on
+    // an Apple M3 Max answers other words than its source's, and others again without optimization.
+    let optimized: &[&str] = &["picked", "copied", "changed"];
+    for (library, fixture, entries) in [
+        ("optimized", "shader_programs/returned_structs", optimized),
+        (
+            "unoptimized",
+            "shader_programs/returned_structs_unoptimized",
+            &["picked", "changed"],
+        ),
+    ] {
+        for entry in entries {
+            b.row(&format!("{library}-{entry}"), |b| {
+                // Two structs of 1,232 bytes.
+                let given: Vec<u32> = (0..616u32).map(|i| i.wrapping_mul(0x9E37_79B1)).collect();
+                let given = b.words(&given)?;
+                let pipeline = b.kernel(fixture, &format!("rs_{entry}"))?;
+                words(b, (pipeline, 1), &[given], Element::U32)
+            });
+        }
+    }
+}
+
 /// The function constants of `values`, from index 0 on.
 fn from_zero(values: Vec<(DataType, Vec<u8>)>) -> Vec<ConstantValue> {
     (0..)
@@ -240,6 +274,26 @@ fn converted(b: &mut Bench<'_>) {
             let pipeline =
                 b.kernel_with("shader_programs/converted_constants", "cv_read", &constants)?;
             words(b, (pipeline, 3), &[], Element::U32)
+        });
+    }
+}
+
+fn summed(b: &mut Bench<'_>) {
+    for (name, x, y, z) in [
+        ("within", 1_000u32, 77u32, -5i32),
+        ("past-the-end", 4_000_000_000, 400_000_000, 1 << 30),
+        ("at-0", 0, u32::MAX, 0),
+        ("at-the-end", u32::MAX, 0, i32::MAX),
+    ] {
+        let constants = from_zero(vec![
+            (DataType::UInt, x.to_le_bytes().to_vec()),
+            (DataType::UInt, y.to_le_bytes().to_vec()),
+            (DataType::Int, z.to_le_bytes().to_vec()),
+        ]);
+        b.row(name, |b| {
+            let pipeline =
+                b.kernel_with("shader_programs/sums_in_constants", "sc_read", &constants)?;
+            words(b, (pipeline, 2), &[], Element::U32)
         });
     }
 }

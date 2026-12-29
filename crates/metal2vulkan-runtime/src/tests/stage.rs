@@ -629,8 +629,8 @@ fn a_compile_breach_kept_with_any_result_is_dropped() {
 /// [`an_ended_breach_holds_to_its_helper_version_and_is_a_miss_below_it`] until
 /// `HELPER_VERSION` is bumped and the pair here is the new one.
 const HELPER_CODE: (u32, &str) = (
-    6,
-    "913c326d62af64119139b8631c83b516407050cafbc264a404774f3c5b06e447",
+    7,
+    "7d00ded70a76fd9bd8e37e7740117ea293c69bd097f4a438b26e9787a9899d7e",
 );
 
 /// The helper's own code as stage.rs holds it: `serve_stage` through `compile`, and
@@ -1329,8 +1329,8 @@ pub(crate) mod on_device {
                 other => panic!("{name}: {:?}", other.err()),
             };
             fill(name, &instance, &device, &first);
-            // As the process's first pipeline, it waits for the process's first compile.
-            drop(crate::first_compile::hold());
+            // As the device's first pipeline, it waits for the device's first compile.
+            drop(crate::first_compile::hold(&[device.core()]));
             let waits = || device.counters().metrics().pipeline_cache_lock_waits;
             let before = waits();
             let state = make(&device)

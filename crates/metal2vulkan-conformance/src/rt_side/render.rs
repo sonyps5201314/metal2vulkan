@@ -9,7 +9,7 @@
 use super::compute::usage;
 use super::{keep, on_a_thread, waited_for, RtSide, WAIT};
 use crate::case::{Answer, Failure, Handle, PassOutcome, Side};
-use crate::compute_pass::{ComputePass, ComputeStep};
+use crate::compute_pass::{ComputePass, ComputeStep, PassResource, USAGE_READ, USAGE_WRITE};
 use crate::function_facts::{ConstantAt, ConstantValue};
 use crate::render::{
     let_go, AttachmentPlace, BlitStep, BufferRows, CommitsAt, MeshPipelineSpec, NewFunctions,
@@ -79,12 +79,57 @@ fn written_by_the_host(piece: &RenderWork) -> bool {
     )
 }
 
+/// Whether the host writes behind something `work` encodes: the pieces a list is cut into then wait
+/// for the case's own commit, as the whole list does. What it writes ahead of everything holds none.
+fn written_behind(work: &[RenderWork]) -> bool {
+    (work.iter().skip_while(|piece| written_by_the_host(piece))).any(written_by_the_host)
+}
+
+/// The indirect command buffers whose commands `piece` executes.
+fn executed(piece: &RenderWork) -> Vec<Handle> {
+    match piece {
+        RenderWork::Pass(pass) => (pass.steps.iter())
+            .filter_map(|step| match step {
+                RenderStep::ExecuteCommands { commands, .. }
+                | RenderStep::ExecuteCommandsOfRange { commands, .. } => Some(*commands),
+                _ => None,
+            })
+            .collect(),
+        RenderWork::Compute { steps, .. } => (steps.iter())
+            .filter_map(|step| match step {
+                ComputeStep::ExecuteCommands { commands, .. }
+                | ComputeStep::ExecuteCommandsOfRange { commands, .. } => Some(*commands),
+                _ => None,
+            })
+            .collect(),
+        RenderWork::ComputeCommands { commands, .. }
+        | RenderWork::InheritedComputeCommands { commands, .. }
+        | RenderWork::ComputeCommandsOfRange { commands, .. } => vec![*commands],
+        _ => Vec::new(),
+    }
+}
+
+/// What the encoding of a case's command buffer came to.
+struct Encoded {
+    /// Why each piece of the work was refused, where one was.
+    refused: Vec<Option<Failure>>,
+    /// The command buffers that hold the work ahead of what the case commits itself, in its order:
+    /// none, but where a test has the work cut.
+    ahead: Vec<rt::CommandBuffer>,
+}
+
 /// What a committed command buffer ended with, waited for within [`WAIT`]. Behind the pieces'
-/// refusals come those of the executions it left for its commit, which had answered `Ok`.
-fn ended(command_buffer: &rt::CommandBuffer, mut refused: Vec<Option<Failure>>) -> PassOutcome {
-    let late = command_buffer.take_refused_executions();
-    refused.extend(late.iter().map(|error| Some(Failure::of_rt(error))));
-    let Some(word) = waited_for(command_buffer, WAIT) else {
+/// refusals come those of the executions it left for its commit or for what the GPU writes, which had
+/// answered `Ok`: they are all there once it ended, and of the command buffers its work was cut into
+/// each holds its own.
+fn ended(command_buffer: &rt::CommandBuffer, encoded: Encoded) -> PassOutcome {
+    let Encoded { mut refused, ahead } = encoded;
+    let word = waited_for(command_buffer, WAIT);
+    for held in ahead.iter().chain([command_buffer]) {
+        let late = held.take_refused_executions();
+        refused.extend((late.iter()).map(|refused| Some(Failure::of_rt(&refused.error))));
+    }
+    let Some(word) = word else {
         return PassOutcome {
             refused,
             status: Value::Nothing(Negative::NeverReturned),
@@ -119,8 +164,10 @@ fn store(action: StoreAction) -> Answer<rt::StoreAction> {
     })
 }
 
-/// An attachment's store action options, refused where set: the runtime's attachments have no
-/// field for them.
+/// A depth or stencil attachment's store action options, refused where set: the runtime's
+/// attachments have no field for them. A colour attachment's one option,
+/// `MTLStoreActionOptionCustomSamplePositions`, is left out, as the program that uses the runtime
+/// leaves it out: the samples it keeps the positions of resolve to their average wherever they lie.
 fn optionless(options: StoreActionOptions) -> Answer<()> {
     if options != StoreActionOptions::default() {
         return Err(Failure::unavailable("storeActionOptions"));
@@ -575,15 +622,13 @@ impl RtSide<'_> {
     pub(super) fn run_render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
         let queue = self.queue()?.clone();
         let mut command_buffer = queue.command_buffer().map_err(of_rt)?;
-        self.pieces_wait(work.iter().any(written_by_the_host));
-        let refused = on_a_thread(self.encodes_elsewhere(), || {
-            self.encode_work(&queue, &mut command_buffer, work, None)
-        });
+        self.pieces_wait(written_behind(work));
+        let encoded = self.encode_list(&queue, &mut command_buffer, work, None);
         {
             self.ahead_of_the_commits()?;
             command_buffer.commit().map_err(of_rt)?;
         }
-        Ok(ended(&command_buffer, refused))
+        Ok(ended(&command_buffer, encoded))
     }
 
     /// [`crate::case::Side::render_on_queues`].
@@ -605,14 +650,12 @@ impl RtSide<'_> {
             let queue = queue?;
             let mut command_buffer = queue.command_buffer().map_err(of_rt)?;
             self.pieces_wait(match commits {
-                CommitsAt::AsEncoded => work.iter().any(written_by_the_host),
+                CommitsAt::AsEncoded => written_behind(work),
                 CommitsAt::AfterTheLast => {
                     (queued.iter()).any(|queued| queued.work.iter().any(written_by_the_host))
                 }
             });
-            let refused = on_a_thread(self.encodes_elsewhere(), || {
-                self.encode_work(&queue, &mut command_buffer, work, Some(&event))
-            });
+            let encoded = self.encode_list(&queue, &mut command_buffer, work, Some(&event));
             if commits == CommitsAt::AsEncoded {
                 self.ahead_of_the_commits()?;
                 command_buffer.commit().map_err(of_rt)?;
@@ -620,7 +663,7 @@ impl RtSide<'_> {
             if commits == CommitsAt::AfterTheLast {
                 self.takes_its_place(&command_buffer)?;
             }
-            made.push((command_buffer, refused));
+            made.push((command_buffer, encoded));
         }
         if commits == CommitsAt::AfterTheLast {
             self.ahead_of_the_commits()?;
@@ -629,8 +672,82 @@ impl RtSide<'_> {
             }
         }
         Ok((made.into_iter())
-            .map(|(command_buffer, refused)| ended(&command_buffer, refused))
+            .map(|(command_buffer, encoded)| ended(&command_buffer, encoded))
             .collect())
+    }
+
+    /// Encodes `work` into `command_buffer`, on a thread of its own where a test has it so.
+    fn encode_list(
+        &mut self,
+        queue: &rt::CommandQueue,
+        command_buffer: &mut rt::CommandBuffer,
+        work: &[RenderWork],
+        event: Option<&rt::SharedEvent>,
+    ) -> Encoded {
+        let first = self.pieces_so_far();
+        let refused = on_a_thread(self.encodes_elsewhere(), || {
+            self.encode_work(queue, command_buffer, work, event)
+        });
+        Encoded {
+            refused,
+            ahead: self.pieces_from(first),
+        }
+    }
+
+    /// The indirect command buffers whose commands `piece` changes as the command buffer runs: those
+    /// a kernel is given to write, and the one a blit copies commands into.
+    fn changed(&self, piece: &RenderWork) -> Vec<Handle> {
+        match piece {
+            RenderWork::CopyCommands { into, .. } => vec![*into],
+            RenderWork::Fenced(fenced) => self.changed(&fenced.command),
+            _ => self.given(piece, USAGE_WRITE),
+        }
+    }
+
+    /// Those whose commands `piece` may copy as the command buffer runs: those a kernel is given at
+    /// all, and the one a blit copies commands from.
+    fn copied(&self, piece: &RenderWork) -> Vec<Handle> {
+        match piece {
+            RenderWork::CopyCommands { from, .. } => vec![*from],
+            RenderWork::Fenced(fenced) => self.copied(&fenced.command),
+            _ => self.given(piece, USAGE_READ | USAGE_WRITE),
+        }
+    }
+
+    /// Those a kernel of `piece` is given for one of `usages`, or in an argument buffer.
+    fn given(&self, piece: &RenderWork, usages: u64) -> Vec<Handle> {
+        let given = |resource: &PassResource, usage: &u64| match resource {
+            PassResource::Commands(commands) if usage & usages != 0 => Some(*commands),
+            _ => None,
+        };
+        match piece {
+            RenderWork::Dispatch(dispatch) => (self.argument_commands.iter())
+                .filter(|(arguments, _)| dispatch.buffers.iter().any(|(held, _)| held == arguments))
+                .map(|(_, commands)| *commands)
+                .collect(),
+            RenderWork::Compute { steps, .. } => (steps.iter())
+                .flat_map(|step| match step {
+                    ComputeStep::UseResource { resource, usage } => {
+                        Vec::from_iter(given(resource, usage))
+                    }
+                    ComputeStep::UseResources { usage, resources } => (resources.iter())
+                        .filter_map(|resource| given(resource, usage))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the GPU changes, from the piece `at` of `work` on, indirect commands that it executes
+    /// ahead of them or in that piece itself, or copies in a piece before it.
+    fn changes_what_ran(&self, work: &[RenderWork], at: usize) -> bool {
+        let mut ran = Vec::from_iter(work[..=at].iter().flat_map(executed));
+        ran.extend(work[..at].iter().flat_map(|piece| self.copied(piece)));
+        !ran.is_empty()
+            && (work[at..].iter())
+                .any(|piece| (self.changed(piece).iter()).any(|commands| ran.contains(commands)))
     }
 
     /// Encodes `work` in order: why each piece was refused, where one was. `event` is the one its
@@ -645,6 +762,7 @@ impl RtSide<'_> {
         let no_event = || Failure::named("NoEvent", "a command buffer of `render` names none");
         let mut refused = Vec::with_capacity(work.len());
         for (at, piece) in work.iter().enumerate() {
+            self.parts_a_change(|| self.changes_what_ran(work, at));
             if at > 0 {
                 if let Err(failure) = self.ahead_of_an_encoder(queue, command_buffer) {
                     refused.push(Some(failure));
@@ -883,7 +1001,7 @@ impl RtSide<'_> {
                 })(),
                 RenderWork::Blit(pass) => (|| {
                     let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
-                    if let Some(fence) = pass.waits {
+                    for &fence in &pass.waits {
                         blit.wait_for_fence(self.held_fence(fence)?)
                             .map_err(of_rt)?;
                     }
@@ -1056,6 +1174,7 @@ impl RtSide<'_> {
                     RenderWork::Dispatch(dispatch) => {
                         self.dispatched.insert(dispatch.pipeline.0 as usize);
                     }
+                    RenderWork::EncodeCommand { command, .. } => self.holds_states_of(command, &[]),
                     RenderWork::Compute { steps, .. } => {
                         self.dispatched
                             .extend(steps.iter().filter_map(|step| match step {
@@ -1158,7 +1277,6 @@ impl RtSide<'_> {
         descriptor.render_target_array_length = pass.array_length;
         for (at, color) in pass.colors.iter().enumerate() {
             let Some(held) = color.texture else { continue };
-            optionless(color.options)?;
             let attachment = (descriptor.color_attachments.get_mut(at))
                 .ok_or_else(|| Failure::named("NoSuchAttachment", format!("color {at}")))?;
             attachment.texture = Some(self.held_texture(held)?.clone());
@@ -1323,6 +1441,30 @@ impl RtSide<'_> {
                 object,
                 mesh,
             } => (encoder.draw_mesh_threadgroups(*groups, *object, *mesh)).map_err(of_rt),
+            RenderStep::DrawObjectThreads {
+                threads,
+                object,
+                mesh,
+            } => (encoder.draw_mesh_threads(*threads, *object, *mesh)).map_err(of_rt),
+            RenderStep::DrawObjectThreadgroupsIndirect {
+                buffer: held,
+                offset,
+                object,
+                mesh,
+            } => (encoder.draw_mesh_threadgroups_indirect(buffer(*held)?, *offset, *object, *mesh))
+                .map_err(of_rt),
+            RenderStep::ObjectBytes { bytes, index } => {
+                encoder.set_object_bytes(bytes, *index).map_err(of_rt)
+            }
+            RenderStep::MeshBytes { bytes, index } => {
+                encoder.set_mesh_bytes(bytes, *index).map_err(of_rt)
+            }
+            RenderStep::ObjectBufferOffset { offset, index } => {
+                (encoder.set_object_buffer_offset(*offset, *index)).map_err(of_rt)
+            }
+            RenderStep::MeshBufferOffset { offset, index } => {
+                (encoder.set_mesh_buffer_offset(*offset, *index)).map_err(of_rt)
+            }
             RenderStep::ObjectBuffer {
                 buffer: held,
                 offset,
@@ -1765,18 +1907,14 @@ impl RtSide<'_> {
             RenderStep::UpdateFence { fence, .. } => {
                 (encoder.update_fence(self.held_fence(*fence)?)).map_err(of_rt)
             }
-            // The scope and the stages only narrow what Metal orders: the runtime's barrier orders
-            // every access of the encoder's draws so far before its later ones.
-            RenderStep::BarrierScope { .. } | RenderStep::TextureBarrier => {
-                encoder.memory_barrier().map_err(of_rt)
+            RenderStep::BarrierScope { scope, .. } => {
+                encoder.memory_barrier_with_scope(*scope).map_err(of_rt)
             }
             // The runtime's calls name no stages: a use declares the access for every one, and a
             // barrier orders every one.
             RenderStep::BarrierResources { resources, .. } => {
-                for held in resources {
-                    resource(held)?;
-                }
-                encoder.memory_barrier().map_err(of_rt)
+                let held: Answer<Vec<_>> = resources.iter().map(resource).collect();
+                encoder.memory_barrier_with_resources(&held?).map_err(of_rt)
             }
             RenderStep::TileBuffer { .. }
             | RenderStep::TileTexture { .. }

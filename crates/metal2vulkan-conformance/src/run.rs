@@ -2,7 +2,7 @@
 //!
 //! One function per leg, so the command, a test and a device lane all drive the same code.
 
-use crate::case::{Case, Venue};
+use crate::case::{Case, Side, Venue};
 use crate::device::Venues;
 use crate::known_gaps::{ending, KnownGap};
 use crate::lost_writes;
@@ -11,6 +11,7 @@ use crate::report::Report;
 use crate::stability::Stability;
 use crate::transcript::Transcript;
 use crate::verdict::Verdict;
+use metal2vulkan_devtools::waits::thread_cpu;
 
 /// The runs record mode takes a case's answer over by default, so a case whose behaviour varies
 /// records its outcomes with their frequencies rather than whichever run came last.
@@ -18,6 +19,12 @@ use crate::verdict::Verdict;
 /// A case whose work nothing orders asks for more through
 /// [`crate::case::Case::record_runs`].
 pub const RECORD_RUNS: u32 = 3;
+
+/// What [`check`] prints ahead of a case's name before the case's first call.
+pub const STARTS: &str = "checking ";
+
+/// What [`check`] prints ahead of a case's name and its verdict's word.
+pub const ANSWERS: &str = "checked ";
 
 /// The cases `names` selects, or every case where `names` is empty.
 pub fn selected(names: &[String]) -> Result<Vec<Box<dyn Case>>, String> {
@@ -44,6 +51,14 @@ pub fn part_named(text: &str) -> Result<(usize, usize), String> {
 /// each case is in one part, and neighbours, often one family and as long as each other, are apart.
 pub fn part_of<T>(cases: Vec<T>, (part, of): (usize, usize)) -> Vec<T> {
     cases.into_iter().skip(part - 1).step_by(of).collect()
+}
+
+/// The case named `from` and those behind it in `cases`.
+pub fn from_on(mut cases: Vec<Box<dyn Case>>, from: &str) -> Result<Vec<Box<dyn Case>>, String> {
+    let at = (cases.iter().position(|case| case.name() == from))
+        .ok_or_else(|| format!("--from {from}: no case of the selection"))?;
+    cases.drain(..at);
+    Ok(cases)
 }
 
 /// Replay `cases` on the runtime (`metal2vulkan-runtime`), on the device `venues` names, as a report,
@@ -102,7 +117,15 @@ pub fn replay_rt_on_under(
             let before = counters.metrics();
             let gauges_before = counters.gauges();
             let mut side = crate::rt_side::RtSide::new(&device);
-            let result = replay(case.as_ref(), &mut side);
+            // Asked again, on a side of its own, where the host held a translation of it up.
+            let (result, late) = crate::late::asked(case.name(), thread_cpu, || {
+                side = crate::rt_side::RtSide::new(&device);
+                replay(case.as_ref(), &mut side)
+            });
+            if let Some(late) = late {
+                eprintln!("{late}");
+                report.late(late);
+            }
             let colours = crate::diagnosis::colours(case.as_ref(), &mut side);
             drop(side);
             let after = counters.metrics();
@@ -197,7 +220,8 @@ pub fn replay_rt_on_under(
 /// Run each of `cases` once on the runtime alone, on the device `venues` names, print what it
 /// answered, and say whether each ran to its end. No recording is read, so a case can run on
 /// lavapipe before Metal has answered it: a shader without an end shows there and not on a Mac's
-/// GPU, which the desktop draws with.
+/// GPU, which the desktop draws with. A note the run announces and nothing declares, which a replay
+/// beside the recording calls a difference, is printed on a line of its own.
 pub fn alone(venues: Venues, cases: &[Box<dyn Case>]) -> Result<bool, String> {
     let device = crate::rt_side::RtDevice::open(venues)?;
     println!("alone on {}", device.venue().label());
@@ -205,8 +229,14 @@ pub fn alone(venues: Venues, cases: &[Box<dyn Case>]) -> Result<bool, String> {
     for case in cases {
         eprintln!("replaying {}", case.name());
         let mut sites = crate::transcript::Sites::new();
-        let stopped = case.run(&mut crate::rt_side::RtSide::new(&device), &mut sites);
-        let root = sites.finish().root;
+        let mut side = crate::rt_side::RtSide::new(&device);
+        let stopped = case.run(&mut side, &mut sites);
+        sites.notices(crate::replay::NOTICES_SITE, &side.announced());
+        let ours = sites.finish();
+        for code in crate::compare::undeclared_notices(&ours, &case.allowances()) {
+            println!("undeclared {}: {code}", case.name());
+        }
+        let root = ours.root;
         let answers = serde_json::to_string(&root).map_err(|error| error.to_string())?;
         println!("answers {}: {answers}", case.name());
         match (&stopped, root.first_error()) {
@@ -335,4 +365,85 @@ pub fn validated_leg(case: &dyn Case) -> Result<(), String> {
     sites.push(crate::case::inputs_node(&inputs));
     let _ = case.run(&mut side, &mut sites);
     Ok(())
+}
+
+/// Run each of `cases` on this Mac's own Metal, on the device `device` names or the system's
+/// default one, compare it with its recording as a replay does, and say whether each is compliant.
+///
+/// A case prints [`STARTS`] and its name before its first call, then [`ANSWERS`], its name and its
+/// verdict's word, and below that what differs. One that record mode doesn't run on Metal
+/// ([`crate::case::MetalSource`]) is `skipped`, and one whose recording can't be held against is an
+/// `error`.
+///
+/// The recordings are one chip's answers. On another, what the device's own arithmetic moves reads
+/// `divergent` too, and no ledger excuses it.
+#[cfg(target_os = "macos")]
+pub fn check(device: Option<&str>, cases: &[Box<dyn Case>]) -> Result<bool, String> {
+    let mut compliant = true;
+    for case in cases {
+        let name = case.name();
+        // Ahead of the case's line: a device that is not there, or not there any more, is no
+        // answer of the case, and it ends the check.
+        let side = matches!(case.metal_source(), crate::case::MetalSource::Run).then(|| {
+            device.map_or_else(
+                crate::metal_side::MetalSide::new,
+                crate::metal_side::MetalSide::on_named,
+            )
+        });
+        let side = side.transpose()?;
+        eprintln!("{STARTS}{name}");
+        crate::gpu_fault::starts(name);
+        let Some(mut side) = side else {
+            println!("{ANSWERS}{name} skipped");
+            continue;
+        };
+        match replay(case.as_ref(), &mut side) {
+            Ok(row) => {
+                compliant &= row.verdict.is_compliant();
+                println!("{ANSWERS}{name} {}", row.verdict.word());
+                if row.verdict != Verdict::Exact {
+                    println!("{}", row.verdict);
+                }
+            }
+            Err(why) => {
+                compliant = false;
+                println!("{ANSWERS}{name} error\n{why}");
+            }
+        }
+    }
+    Ok(compliant)
+}
+
+/// [`check`] in children of this command, which goes on behind a case that ends one and gives each
+/// case `limit` to answer in ([`crate::go_on`]). The count of each verdict is its last lines.
+pub fn check_going_on(
+    device: Option<&str>,
+    cases: &[Box<dyn Case>],
+    limit: std::time::Duration,
+) -> Result<bool, String> {
+    let program =
+        std::env::current_exe().map_err(|error| format!("this command's own path: {error}"))?;
+    let names: Vec<String> = cases.iter().map(|case| case.name().to_owned()).collect();
+    let child = |given: &[String]| {
+        let mut command = std::process::Command::new(&program);
+        command.arg("check");
+        command.args(device.iter().flat_map(|&device| ["--device", device]));
+        command.args(given);
+        command
+    };
+    let went = crate::go_on::go_on(&names, limit, child, |line| println!("{line}"));
+    print!("\n{}", went.render());
+    if let Some(why) = &went.stopped {
+        println!("\nThe run stopped: {why}. The GPU may still be at a case's work.");
+        if let [next, ..] = &went.left[..] {
+            println!("Once it answers again, the same command with `--from {next}` goes on.");
+        }
+    }
+    Ok(went.compliant)
+}
+
+/// There is no Metal to check off macOS.
+#[cfg(not(target_os = "macos"))]
+pub fn check(_device: Option<&str>, _cases: &[Box<dyn Case>]) -> Result<bool, String> {
+    Err("check runs on macOS, where Metal is".to_owned())
 }

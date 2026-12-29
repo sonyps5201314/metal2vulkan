@@ -1790,8 +1790,8 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 /// device address (`access.handle.lookup.psb`, `access.handle.sampler_lookup.psb`) and search the
 /// stage's tables: four texture lookups and one sampler lookup, every module L3-valid. A profile
 /// without the heap or device addresses refuses typed, naming what it lacks; none refuses
-/// `NotImplemented`. A texture loaded through a `select` of two nested buffers' addresses has no
-/// known member and stays `NotImplemented`.
+/// `NotImplemented`. A texture loaded through a `select` of two nested buffers' addresses is looked
+/// up through the address chosen, as each buffer's own is.
 #[test]
 fn nested_argument_buffer_handles_are_heap_lookups() {
     let text = NESTED_HANDLES.replace("@@LEAVES@@", "%el");
@@ -1831,11 +1831,10 @@ fn nested_argument_buffer_handles_are_heap_lookups() {
     );
     assert!(merged.contains("%sel = select"), "{merged}");
     let bc = assemble(&merged);
-    let u = unsupported(compile(&bc, "nested_handles", &moltenvk()).expect_err("refused"));
-    assert_eq!(
-        (u.feature, u.needs),
-        (Feature::ArgumentBufferTextures, Needs::NotImplemented)
-    );
+    let p = moltenvk();
+    let a = compile(&bc, "nested_handles", &p).unwrap_or_else(|e| panic!("chosen: {e}"));
+    link_and_validate(&a, &p).unwrap_or_else(|e| panic!("chosen: L3: {e}"));
+    assert_eq!(uses(&a, "access.handle.lookup.psb"), 4);
 }
 
 /// The owned fixture `reflection_argument_buffers` samples the texture of its nested argument
@@ -2090,7 +2089,7 @@ fn a_heap_texel_write_is_the_devices_write() {
 /// A kernel that reads, and queries the width of, the texture one of two adjacent argument-buffer
 /// members names (`cond ? r.a : r.b`), in the frontend's form: a `select` of the two members'
 /// addresses, a plain `i64` load of the resource id there, and its `inttoptr`. The second member's
-/// access is `second`; with `escapes` the integer is also stored, so observed.
+/// access is `second`; with `escapes` the integer is also stored.
 fn member_word_module(second: &str, escapes: bool) -> Vec<u8> {
     let access = second
         .split(", ")
@@ -2154,9 +2153,9 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 /// of their addresses and turned back into the handle, is the heap handle a load of the selected
 /// member reads: one handle-table lookup of the id (either member's slot holds a `sample` texture,
 /// so the class is the sampled one), read and queried as a heap texture. A profile without the
-/// sampled heap refuses it naming the features. A pair of members of different accesses, whose
-/// handle has no one class, and an integer the kernel also stores (the guest's bits observed) stay
-/// refused.
+/// sampled heap refuses it naming the features. An integer the kernel also stores in a buffer is the
+/// same handle, whose resource ID the store writes. A pair of members of different accesses, whose
+/// handle has no one class, stays refused.
 #[test]
 fn a_selected_member_resource_id_is_a_heap_lookup() {
     let bc = member_word_module("texture2d<half, sample>", false);
@@ -2185,9 +2184,12 @@ fn a_selected_member_resource_id_is_a_heap_lookup() {
     let u = unsupported(compile(&mixed, "heap_word", &moltenvk()).expect_err("mixed accesses"));
     assert_eq!(u.feature, Feature::ArgumentBufferTextures);
     assert_eq!(u.needs, Needs::NotImplemented);
-    let observed = member_word_module("texture2d<half, sample>", true);
-    let e = compile(&observed, "heap_word", &moltenvk()).expect_err("observed integer");
-    assert!(matches!(&e, Error::Unsupported(_)), "observed integer: {e}");
+    let stored = member_word_module("texture2d<half, sample>", true);
+    let p = moltenvk();
+    let a = compile(&stored, "heap_word", &p).unwrap_or_else(|e| panic!("stored: {e}"));
+    link_and_validate(&a, &p).unwrap_or_else(|e| panic!("stored: L3: {e}"));
+    assert_eq!(lookups(&a, "access.handle.lookup"), 1, "stored");
+    assert_eq!(lookups(&a, "access.handle.store"), 1, "stored");
 }
 
 /// The census name of a heap element's read on `p`: checked in the shader where the profile has no
@@ -2670,10 +2672,10 @@ const OP_IMAGE_QUERY_SIZE_LOD: u16 = crate::spv::Op::ImageQuerySizeLod as u16;
 const OP_IMAGE_QUERY_LEVELS: u16 = crate::spv::Op::ImageQueryLevels as u16;
 const OP_UDIV: u16 = crate::spv::Op::UDiv as u16;
 
-/// A dynamic index over a struct whose texture members differ names no one member: refused
-/// `ArgumentBufferTextures NotImplemented`, as a span over several members is.
+/// A dynamic index over a struct whose texture members differ names no one member: the texture is the
+/// 8 bytes at the index, and its access the operation's own.
 #[test]
-fn a_dynamic_index_over_several_members_is_not_implemented() {
+fn a_dynamic_index_over_several_members_reads_the_bytes_there() {
     let bc = assemble(
         r#"%struct.T = type { ptr addrspace(1) }
 %struct.R = type { %struct.T, %struct.T }
@@ -2707,9 +2709,9 @@ declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr add
 !10 = !{!"Metal", i32 4, i32 0, i32 0}
 "#,
     );
-    let u = unsupported(compile(&bc, "heap_members", &moltenvk()).expect_err("refused"));
-    assert_eq!(u.feature, Feature::ArgumentBufferTextures);
-    assert_eq!(u.needs, Needs::NotImplemented);
+    let p = moltenvk();
+    let a = compile(&bc, "heap_members", &p).unwrap_or_else(|e| panic!("{e}"));
+    link_and_validate(&a, &p).unwrap_or_else(|e| panic!("L3: {e}"));
 }
 
 /// A cube's explicit gradients through a sampler loaded from an argument buffer: the sample takes
@@ -3465,19 +3467,15 @@ declare void @air.concurrent_dispatch_threadgroups_compute_command(ptr addrspace
 
 /// `air.set_pipeline_state_compute_command`'s pipeline operand is a `compute_pipeline_state`
 /// handle, the class of the argument-buffer member it is loaded from, so a GPU-encoded compute
-/// command is no class conflict: it is its family's refusal, `GpuEncodedIndirectCommands`, not
-/// implemented, on every committed profile. The same pipeline state also read as bytes still
-/// conflicts: `HandleAsPointer`, not representable.
+/// command is no class conflict: it compiles on every committed profile. The same pipeline state
+/// also read as bytes still conflicts: `HandleAsPointer`, not representable.
 #[test]
-fn a_command_set_to_an_argument_buffer_pipeline_state_is_its_family_refusal() {
+fn a_command_takes_an_argument_buffers_pipeline_state_and_none_read_as_bytes() {
     let bc = assemble(&icb_pipeline_kernel("set_pipeline", "  %v = add i32 %t, 1"));
     for (stem, p) in committed_profiles().expect("profiles") {
-        let u = unsupported(compile(&bc, "set_pipeline", &p).expect_err(&stem));
-        assert_eq!(
-            (u.feature, u.needs),
-            (Feature::GpuEncodedIndirectCommands, Needs::NotImplemented),
-            "{stem}"
-        );
+        if let Err(e) = compile(&bc, "set_pipeline", &p) {
+            panic!("{stem}: {e:?}");
+        }
     }
     let bc = assemble(&icb_pipeline_kernel(
         "pipeline_bytes",
@@ -3714,8 +3712,7 @@ sample:
 
 /// A heap texture (loaded from an argument buffer) inside a struct is forwarded: the `extractvalue`
 /// in the inlined callee's block reads the lookup's element, carried there like any operand. A
-/// merge of a handle struct with itself is a member-wise phi whose extraction still resolves to the
-/// one texture.
+/// merge of a handle struct with itself is that struct, whose texture the extraction names.
 #[test]
 fn a_heap_handle_aggregate_forwards_its_element_and_a_merged_one_resolves() {
     let body = r#"%tex = type { ptr addrspace(1) }
@@ -3801,8 +3798,8 @@ y:
     );
     let bc = assemble(&merged);
     let a = compiled(&bc, "agg_merged", &moltenvk());
-    assert_eq!(uses(&a, "arith.aggregate.handle"), 1);
-    assert_eq!(uses(&a, "arith.aggregate.member"), 0);
+    let aggregates = |name: &&String| name.starts_with("arith.aggregate");
+    assert_eq!(a.strategies.entries.keys().find(aggregates), None);
     assert_eq!(texture_slots(&a), vec![0]);
 }
 

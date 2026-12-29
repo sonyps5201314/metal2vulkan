@@ -32,7 +32,7 @@ use ash::vk;
 use metal2vulkan::{
     bind::{function_table_entry_offset, function_table_header},
     metal::PrimitiveType,
-    pipeline::{FunctionHandle, IndirectDispatchLayout, IndirectDrawLayout},
+    pipeline::{FunctionHandle, IndirectDispatchLayout, IndirectDrawLayout, IndirectMeshLayout},
 };
 
 /// An identity is another's where any byte of it differs, and names the version before the device
@@ -97,7 +97,7 @@ fn an_identity_names_the_part_that_differs() {
 /// a capture, and what a replay makes from them that the fields do not say. A change of any of it
 /// is another version: add a line, and never edit one a build was released with.
 #[cfg(unix)]
-const MEANT: [(u32, &str); 3] = [
+const MEANT: [(u32, &str); 4] = [
     (
     1,
     "BlockCaptureInfo { class: Private, alloc_len: 1, offset: 2, len: 3, gpu_address: 4, \
@@ -129,6 +129,19 @@ const MEANT: [(u32, &str); 3] = [
      patches at 0x10, 0x18, 0x20 scaled at 0x28, strides at 0x8 before 0x10 of 0x58, zeros 0x10000 less 0x80000000; dispatches [3, 1, 0, 80, b, 0, b, 0], slots at 0x0, counts at 0x8, \
      0x18, regions at 0x28, 0x48, 0x68; table [1, 3], entries from 0x8 by 0x4, null 0",
     ),
+    // A render command holds the word of its pipeline state, past the last command. Mesh draws are
+    // written down too.
+    (
+    4,
+    "BlockCaptureInfo { class: Private, alloc_len: 1, offset: 2, len: 3, gpu_address: 4, \
+     opaque_buffer_address: 5, opaque_memory_address: 6, imported: true }; unit 0x1000000, granule \
+     0x10000; pool buffer 0x201ff flags 0x10, memory flags 0x6; import buffer 0x201ff flags 0x11; \
+     types 0 and 2, 1 and 3; commands [3, 1, 1, 50, a, 0, b, 0] 0x20, command [c, 0, c, 0, a, 0, 0, \
+     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], draws at 0x2c, 0x40 typed at [90, 94, 120, 98, 124], \
+     patches at 0x10, 0x18, 0x20 scaled at 0x28, strides at 0x8 before 0x10 of 0x58, zeros 0x10000 less 0x80000000; dispatches [3, 1, 0, 80, b, 0, b, 0], slots at 0x0, counts at 0x8, \
+     0x18, regions at 0x28, 0x48, 0x68; table [1, 3], entries from 0x8 by 0x4, null 0; \
+     states at 0x128, of dispatches at 0x14, 0x24, of meshes [3, 0, 1, 98, 10101, 0, b, 0] at 0x200",
+    ),
 ];
 
 /// [`CAPTURE_VERSION`] moves with what a capture means and with nothing else: the last line of
@@ -147,6 +160,7 @@ fn a_capture_s_version_moves_with_what_it_means() {
         opaque_buffer_address: 5,
         opaque_memory_address: 6,
         imported: true,
+        buffers_only: false,
     };
     // The rule that chooses each class's memory type, on a device with one type of each kind and
     // on one whose first cached type is not coherent.
@@ -171,6 +185,7 @@ fn a_capture_s_version_moves_with_what_it_means() {
     let commands = IndirectDrawLayout::new(1, 1).expect("a layout");
     let strided = commands.with_strides(true);
     let dispatches = IndirectDispatchLayout::new(1).expect("a layout");
+    let meshes = IndirectMeshLayout::new([1; 3]).expect("a layout");
     let typed: Vec<u64> = (PrimitiveType::ALL.iter())
         .map(|&of| commands.draws(3, 1, of))
         .collect();
@@ -179,7 +194,8 @@ fn a_capture_s_version_moves_with_what_it_means() {
         "commands {} {:#x}, command {}, draws at {:#x}, {:#x} typed at {typed:x?}, patches at {:#x}, \
          {:#x}, {:#x} scaled at {:#x}, strides at {:#x} before {:#x} of {:#x}, zeros {:#x} less \
          {:#x}; dispatches {}, slots at {:#x}, counts at {:#x}, {:#x}, regions at {:#x}, {:#x}, \
-         {:#x}; table {:x?}, entries from {:#x} by {:#x}, null {:x}",
+         {:#x}; table {:x?}, entries from {:#x} by {:#x}, null {:x}; states at {:#x}, of dispatches \
+         at {:#x}, {:#x}, of meshes {} at {:#x}",
         words(&commands.header(3, 0xa, 0xb)),
         commands.command(0),
         words(&commands.reset_command(0xc, 0xa)),
@@ -205,11 +221,23 @@ fn a_capture_s_version_moves_with_what_it_means() {
         entry(0),
         entry(1) - entry(0),
         FunctionHandle::NULL_WORD,
+        commands.state(3, 1),
+        dispatches.state(true),
+        dispatches.state(false),
+        words(&meshes.header(3, 0xb)),
+        meshes.state(3, 1),
     );
     let ring = Flags::DEVICE_LOCAL | Flags::HOST_VISIBLE | Flags::HOST_COHERENT;
     let cached = Flags::HOST_VISIBLE | Flags::HOST_CACHED;
+    // The word for buffers alone, which a capture kept before it does not hold, needs no version
+    // of its own while a capture without it means what it did.
+    let fields = format!("{fields:?}");
+    let fields = (fields
+        .strip_suffix(", buffers_only: false }")
+        .map(|kept| format!("{kept} }}")))
+    .unwrap_or(fields);
     let meant = format!(
-        "{fields:?}; unit {ALLOCATION_LEN:#x}, granule {GRANULE:#x}; pool buffer {usage:#x} flags \
+        "{fields}; unit {ALLOCATION_LEN:#x}, granule {GRANULE:#x}; pool buffer {usage:#x} flags \
          {:#x}, memory flags {:#x}; import buffer {usage:#x} flags {:#x}; types {}, {}; \
          {written}",
         POOL_BUFFER.as_raw(),
@@ -314,6 +342,7 @@ pub(crate) mod on_device {
                 opaque_buffer_address: 0,
                 opaque_memory_address: 0,
                 imported: false,
+                buffers_only: false,
             };
             let replayed = replay(&device, capture);
             println!(
@@ -400,6 +429,7 @@ pub(crate) mod on_device {
                     opaque_buffer_address: 0,
                     opaque_memory_address: 0,
                     imported: false,
+                    buffers_only: false,
                 };
                 match replay(&device, capture) {
                     Err(Error::Refused(Refusal::ReplayRange { .. })) => {}
@@ -473,6 +503,7 @@ pub(crate) mod on_device {
                         opaque_buffer_address: 0,
                         opaque_memory_address: 0,
                         imported: false,
+                        buffers_only: false,
                     };
                     let row = (physical.check())
                         .unwrap_or_else(|below| panic!("{name}: {below}"))
@@ -579,6 +610,7 @@ pub(crate) mod on_device {
                 opaque_buffer_address: 0,
                 opaque_memory_address: 0,
                 imported: false,
+                buffers_only: false,
             };
             let replayed = replay(&device, capture);
             println!(
@@ -838,6 +870,8 @@ pub(crate) mod on_device {
                 RangeKind::Import
                 | RangeKind::Export(_)
                 | RangeKind::Sparse
+                | RangeKind::TexelSwizzles
+                | RangeKind::HandleLevels
                 | RangeKind::Preprocess => {
                     panic!("{name}: memory a replay could meet and not give up: {span:?}")
                 }
@@ -875,9 +909,11 @@ pub(crate) mod on_device {
                 // Never quiet by the clock, so what the thread does not make is the replays' doing.
                 let clock = core.pool.hold_idle_clock();
                 core.pool.await_internals();
+                // One wholly free unit in each of the pool's stores.
+                let units = core.pool.stores().count();
                 assert_eq!(
                     own_memory(name, &device, &[]),
-                    (2, 1),
+                    (units, 1),
                     "{name}: at the making"
                 );
                 let live = core.spans.live();
@@ -897,6 +933,7 @@ pub(crate) mod on_device {
                     opaque_buffer_address: target.address,
                     opaque_memory_address: target.address,
                     imported: false,
+                    buffers_only: false,
                 };
                 let capture = match core.capture_replay {
                     Ok(()) => capture,
@@ -1007,7 +1044,7 @@ pub(crate) mod on_device {
     const REPLAY_CHILD: &str = "M2V_CAPTURE_REPLAY_CHILD";
 
     /// A capture as its numbers: what a consumer keeps of one across a process's end.
-    pub(crate) fn numbers_of(capture: &BlockCaptureInfo) -> [u64; 8] {
+    pub(crate) fn numbers_of(capture: &BlockCaptureInfo) -> [u64; 9] {
         [
             (capture.class == MemoryClass::Shared).into(),
             capture.alloc_len,
@@ -1017,6 +1054,7 @@ pub(crate) mod on_device {
             capture.opaque_buffer_address,
             capture.opaque_memory_address,
             capture.imported.into(),
+            capture.buffers_only.into(),
         ]
     }
 
@@ -1034,6 +1072,7 @@ pub(crate) mod on_device {
             opaque_buffer_address: next(),
             opaque_memory_address: next(),
             imported: next() == 1,
+            buffers_only: next() == 1,
         }
     }
 

@@ -14,17 +14,19 @@
 //! **Array fields.** A run-time index makes an offset unknown, but for one shape. A thread-space
 //! `getelementptr` whose first index is a constant, each of whose run-time indices steps over the
 //! elements of an array its own type path names, and whose every use is the address of a load or
-//! store, is a GEP into an array field ([`array_geps`]). The Metal Shading Language leaves an
-//! index past an array undefined, so over a base whose roots are stack allocations at constant
-//! offsets its offsets are its constant displacement plus at most `(len − 1) · stride` for each
-//! run-time index ([`Cx::array_bound`]): the access stays inside the array, apart from the
-//! struct's other fields. Lowering holds every run to that: in the private arena an access
-//! through such a GEP whose index is past its array goes to the sink, a zero load or no store
-//! (`lower::access::local`), and a typed object's access never leaves its levels
-//! (`memory::alloca`). A flattened offset (a run-time pointer index), a
-//! run-time vector lane, an address that more arithmetic offsets or that is merged or stored, a
-//! base that may be null, and memory outside the thread space keep unknown offsets. A run-time
-//! index at a struct level has no IR form.
+//! store, is a GEP into an array field ([`array_geps`]). Its type path does not say where it lies:
+//! a program may walk a structure's bytes through a `char` pointer, and LLVM writes that walk as an
+//! index into the array of chars the structure starts with, past that array's end. So its offset
+//! is unknown too, unless of each run-time index the IR keeps it below its array's length in every
+//! run, or the array holds pointers, through which no program walks other members
+//! ([`Indices::named`]). Then, over a base whose roots are stack allocations at constant offsets,
+//! its offsets are its constant displacement plus at most `(len − 1) · stride` for each run-time
+//! index ([`Cx::array_bound`]): the access stays inside the array, apart from the struct's other
+//! fields. Lowering holds every run of an array of pointers to that: an access whose index is past
+//! the array goes to the private arena's sink, a zero load or no store (`lower::access::local`). A
+//! flattened offset (a run-time pointer index), a run-time vector lane, an address that more
+//! arithmetic offsets or that is merged or stored, a base that may be null, and memory outside the
+//! thread space keep unknown offsets. A run-time index at a struct level has no IR form.
 //!
 //! A buffer table (an `array_ref` of buffers passed as a thread pointer) is read one element
 //! pointer at a time; each element is its own static root ([`Root::BufferElement`]), bound to its
@@ -41,6 +43,7 @@ use crate::air::abi::{AbiHandle, AbiInt, Member, MemberKind, ParamBinding, Param
 use crate::air::intrinsics::{
     AirIntrinsic, HandleKind, LlvmIntrinsic, Operand, ResultField, Signature,
 };
+use crate::air::ir::bounds::Bounds;
 use crate::air::ir::gep::{Over, Step};
 use crate::air::ir::{
     AddrSpace, BlockId, Body, Callee, CastOp, Const, ConstExpr, ConstId, GlobalId, Inst, InstId,
@@ -53,17 +56,18 @@ use crate::error::{
     Unsupported,
 };
 use crate::memory::abi_index::AbiIndex;
-use crate::memory::alloca::{self, Strides};
+use crate::memory::alloca::{self, Strides, TypedPath};
+use crate::memory::handles::HANDLE_BYTES;
 use crate::memory::union_find::UnionFind;
 
 mod cells;
+mod folds;
 mod objects;
-mod words;
 
 pub use cells::CellFacts;
 use cells::{Cells, Slot, SlotGroups};
+use folds::{Sum, SumLists, Sums, Term};
 use objects::is_object;
-pub use words::{Member as WordMember, Source as WordSource, WordWebs};
 
 // ---- Roots and root sets ----
 
@@ -113,6 +117,8 @@ pub struct RootSets {
     sets: Vec<Box<[Root]>>,
     index: HashMap<Box<[Root]>, RootSetId>,
     joins: HashMap<(RootSetId, RootSetId), RootSetId>,
+    /// The offsets of the pointers whose offsets differ by alloca ([`Sums::Each`]).
+    sums: SumLists,
 }
 
 /// Ledger bytes of one interned set of `n` roots: the set and its index key (two copies of the
@@ -135,6 +141,7 @@ impl RootSets {
             sets: vec![empty],
             index,
             joins: HashMap::new(),
+            sums: SumLists::default(),
         }
     }
 
@@ -159,6 +166,7 @@ impl RootSets {
             sets: self.sets,
             index: HashMap::new(),
             joins: HashMap::new(),
+            sums: SumLists::default(),
         }
     }
 
@@ -201,6 +209,37 @@ impl RootSets {
     /// The set of one root.
     fn single(&mut self, r: Root, m: &mut Meter) -> Result<RootSetId, Error> {
         self.intern(vec![r], m)
+    }
+
+    /// The offsets in each alloca of a pointer that is one of two, each given as its roots and its
+    /// offsets. One work unit per alloca.
+    fn join_sums(
+        &mut self,
+        (ra, a): (RootSetId, Sums),
+        (rb, b): (RootSetId, Sums),
+        m: &mut Meter,
+    ) -> Result<Sums, Error> {
+        if a == b || b == Sums::NONE {
+            return Ok(a);
+        }
+        if a == Sums::NONE {
+            return Ok(b);
+        }
+        let (ra, rb) = (cells::allocas(self.get(ra)), cells::allocas(self.get(rb)));
+        m.tick(ra.len().saturating_add(rb.len()) as u32)?;
+        let mut all: Vec<(InstId, Sum)> = ra.iter().map(|r| (*r, self.sums.of(a, *r))).collect();
+        for r in rb {
+            let sum = self.sums.of(b, r);
+            match all.binary_search_by_key(&r, |(a, _)| *a) {
+                Ok(at) => {
+                    if let Some((_, s)) = all.get_mut(at) {
+                        *s = s.join(sum);
+                    }
+                }
+                Err(at) => all.insert(at, (r, sum)),
+            }
+        }
+        self.sums.hold(all, m)
     }
 
     /// The union of two sets.
@@ -315,6 +354,9 @@ pub struct PtrFact {
     /// its index is known to carry ([`low_zeros`]). It is never widened: it only falls, and has
     /// five values.
     pub align: u8,
+    /// The offsets in each alloca the value may address, as sums, in the second analysis
+    /// ([`cells`]); [`Sums::NONE`] in the first.
+    sum: Sums,
 }
 
 impl PtrFact {
@@ -323,6 +365,7 @@ impl PtrFact {
         range: OffsetRange::Empty,
         shape: Shape::Empty,
         align: ALIGN_LOG_CAP,
+        sum: Sums::NONE,
     };
 
     fn at(roots: RootSetId, offset: i64) -> PtrFact {
@@ -334,6 +377,7 @@ impl PtrFact {
             },
             shape: Shape::Exact(offset),
             align: twos(i128::from(offset)),
+            sum: Sums::One(Sum::exact(offset)),
         }
     }
 
@@ -343,16 +387,19 @@ impl PtrFact {
             range: OffsetRange::Top,
             shape: Shape::Top,
             align: 0,
+            sum: Sums::One(Sum::ANY),
         }
     }
 
     /// The fact of a pointer that is either of two.
     fn join(self, o: PtrFact, sets: &mut RootSets, m: &mut Meter) -> Result<PtrFact, Error> {
+        let sum = sets.join_sums((self.roots, self.sum), (o.roots, o.sum), m)?;
         Ok(PtrFact {
             roots: sets.join(self.roots, o.roots, m)?,
             range: self.range.join(o.range),
             shape: self.shape.join(o.shape),
             align: self.align.min(o.align),
+            sum,
         })
     }
 }
@@ -645,10 +692,11 @@ pub struct Provenance {
     pub cells: CellFacts,
     /// The entry's bindings and layouts, indexed once.
     pub abi: AbiIndex,
-    /// The GEPs into array fields, sorted, each with its extent ([`array_geps`]).
-    pub array_geps: Vec<(InstId, i64)>,
-    /// The handle words merged at a join ([`WordWebs`]).
-    pub words: WordWebs,
+    /// The GEPs into array fields ([`array_geps`]) that [`Indices::named`] holds of and
+    /// [`Indices::inside`] doesn't, sorted: lowering holds their indices to their arrays.
+    pub held_geps: Vec<InstId>,
+    /// What each GEP's run-time indices are known to be, sorted ([`indices_of`]).
+    pub indices: Vec<(InstId, Indices)>,
 }
 
 /// Make room for `need` more elements of `v`, charging the ledger for any growth before it is
@@ -902,11 +950,96 @@ fn array_extent(e: &Entry, layouts: &TypeLayouts, src_ty: TypeId, idx: &[Value])
     extent
 }
 
+/// Where the run-time indices of a `getelementptr` outside device memory lead, as far as its own type
+/// path and the values say. No other index says it: LLVM writes a walk of a structure's bytes as an
+/// index into the array of chars the structure starts with, past that array's end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Indices {
+    /// Each is one of the elements of an array the type path names, in every run
+    /// (`access::extent`).
+    pub inside: bool,
+    /// There are several, and that holds of each but the first.
+    pub lined: bool,
+    /// Each is that, or steps over an array of pointers, or of what holds them. No program walks
+    /// other members through such an element, so past the array is undefined, as the Metal Shading
+    /// Language leaves it.
+    pub named: bool,
+}
+
+/// The [`Indices`] of each GEP that some of them hold of, sorted.
+fn indices(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    body: &Body,
+    m: &mut Meter,
+) -> Result<Vec<(InstId, Indices)>, Error> {
+    let mut out = Vec::new();
+    let mut bounds = Bounds::new(e.module.types(), e.module.consts(), body);
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let InstKind::Gep {
+            src_ty,
+            indices: idx,
+            ..
+        } = &inst.kind
+        else {
+            continue;
+        };
+        if let Some(Type::Ptr {
+            space: AddrSpace::Device,
+        }) = e.module.types().get(inst.ty)
+        {
+            continue;
+        }
+        let path = array_extent(e, layouts, *src_ty, idx).is_some();
+        let mut at = Indices {
+            inside: path,
+            lined: true,
+            named: path,
+        };
+        let mut met = 0u32;
+        for step in e.module.gep_steps(layouts, *src_ty, idx) {
+            let Some(Step::Elements {
+                index,
+                konst: None,
+                elem,
+                over,
+            }) = step
+            else {
+                continue;
+            };
+            m.tick(1)?;
+            let inside = match over {
+                Over::Array(len) => bounds.below(index, id, len),
+                _ => false,
+            };
+            at.inside &= inside;
+            at.lined &= inside || met == 0;
+            at.named &= inside || e.module.types().holds_pointer(elem);
+            met += 1;
+        }
+        at.lined &= met > 1;
+        if at != Indices::default() {
+            grow(&mut out, 1, m)?;
+            out.push((id, at));
+        }
+    }
+    Ok(out)
+}
+
+/// The entry of `id` in `of`, or none of it.
+pub fn indices_of(of: &[(InstId, Indices)], id: InstId) -> Indices {
+    let at = of.binary_search_by_key(&id, |(g, _)| *g);
+    at.ok()
+        .and_then(|k| of.get(k))
+        .map_or_else(Indices::default, |(_, i)| *i)
+}
+
 /// The GEPs into array fields, sorted, each with its extent ([`array_extent`]): a thread-space
 /// `getelementptr` whose run-time indices each step over an array its own type path names, and
 /// whose every use is the address of a load or store (no further address arithmetic, merge or
-/// escape of the element's address). MSL leaves an index past an array undefined, so such an
-/// access stays inside its array; provenance bounds its offsets there ([`Cx::array_bound`]).
+/// escape of the element's address). Provenance bounds the offsets of those of them whose
+/// indices name elements of their arrays ([`Cx::array_bound`]).
 fn array_geps(
     e: &Entry,
     layouts: &TypeLayouts,
@@ -1044,6 +1177,165 @@ pub(crate) fn low_zeros(e: &Entry, v: Value, depth: u32, cap: u8) -> u8 {
     }
 }
 
+/// The base-2 logarithm of the largest stride [`index_stride`] reads from an index's low bits.
+const STRIDE_LOG_CAP: u8 = 16;
+
+/// The most values [`few`] lists.
+const FEW: usize = 8;
+
+/// Every value integer `v` may have, zero-extended from its type, where its definition, read up to
+/// `depth` instructions deep, leaves at most [`FEW`]: a constant's own, an `i1`'s two, the bits an
+/// `and` with a constant may keep, a `select`'s or `phi`'s sides', and what a sum, product, `or`,
+/// shift left by a constant or an extension makes of those. `None` for any other.
+fn few(e: &Entry, v: Value, depth: u32) -> Option<Vec<u64>> {
+    use crate::air::ir::BinOp as IntOp;
+    if let Some(k) = e.module.int(v) {
+        return Some(vec![k]);
+    }
+    let bits = |v: Value| {
+        let ty = e.module.value_ty(e.func, v)?;
+        e.module.types().int_bits(ty).map(u32::from)
+    };
+    let width = bits(v).filter(|w| (1..=64).contains(w))?;
+    let all = u64::MAX >> (64 - width);
+    if width == 1 {
+        return Some(vec![0, 1]);
+    }
+    let Value::Inst(id) = v else { return None };
+    let depth = depth.checked_sub(1)?;
+    let body = e.module.func(e.func).and_then(|f| f.body.as_ref())?;
+    let mut found: Vec<u64> = match &body.insts.get(id)?.kind {
+        InstKind::BinOp { op, a, b, .. } => {
+            let (x, k) = match (e.module.int(*a), e.module.int(*b)) {
+                (_, Some(k)) => (*a, k),
+                (Some(k), _) if matches!(op, IntOp::Add | IntOp::Mul | IntOp::And | IntOp::Or) => {
+                    (*b, k)
+                }
+                _ => return None,
+            };
+            let each = |f: &dyn Fn(u64) -> u64| {
+                let of = few(e, x, depth)?;
+                Some(of.into_iter().map(f).collect())
+            };
+            match op {
+                IntOp::Add => each(&|x| x.wrapping_add(k))?,
+                IntOp::Mul => each(&|x| x.wrapping_mul(k))?,
+                IntOp::Or => each(&|x| x | k)?,
+                IntOp::Shl if k < u64::from(width) => each(&|x| x << k)?,
+                // The subsets of the mask's bits.
+                IntOp::And if 1 << k.count_ones().min(63) <= FEW as u64 => {
+                    let mut at = k;
+                    let mut found = vec![k];
+                    while at != 0 {
+                        at = (at - 1) & k;
+                        found.push(at);
+                    }
+                    found
+                }
+                _ => return None,
+            }
+        }
+        InstKind::Select { t, f, .. } => {
+            let mut found = few(e, *t, depth)?;
+            found.extend(few(e, *f, depth)?);
+            found
+        }
+        InstKind::Phi { incoming, .. } if incoming.len() <= FEW => {
+            let ways = incoming.iter().map(|(v, _)| few(e, *v, depth));
+            ways.collect::<Option<Vec<_>>>()?.concat()
+        }
+        InstKind::Cast {
+            op: CastOp::ZExt,
+            v,
+        } => few(e, *v, depth)?,
+        InstKind::Cast {
+            op: CastOp::SExt,
+            v,
+        } => {
+            let up = 64 - bits(*v)?;
+            let of = few(e, *v, depth)?;
+            of.into_iter()
+                .map(|x| (((x << up) as i64) >> up) as u64)
+                .collect()
+        }
+        _ => return None,
+    };
+    found.iter_mut().for_each(|x| *x &= all);
+    found.sort_unstable();
+    found.dedup();
+    (found.len() <= FEW).then_some(found)
+}
+
+/// Each value run-time index `v` may have, where its definition leaves few.
+pub(crate) fn index_values(e: &Entry, v: Value) -> Option<Vec<i64>> {
+    let found = few(e, v, 2 * KNOWN_TWOS_DEPTH)?;
+    let bits = e.module.types().int_bits(e.module.value_ty(e.func, v)?)?;
+    let up = 64 - u32::from(bits).clamp(1, 64);
+    let signed = |x: u64| ((x << up) as i64) >> up;
+    Some(found.into_iter().map(signed).collect())
+}
+
+/// Run-time index `v` as a constant and the stride of the multiples past it. The compiler scales the
+/// index of `array[k + 1]` so, and steps over bytes.
+pub(crate) fn index_stride(e: &Entry, v: Value) -> (i64, u64) {
+    use crate::air::ir::{BinOp as IntOp, IntFlags};
+    let depth = 2 * KNOWN_TWOS_DEPTH;
+    let body = e.module.func(e.func).and_then(|f| f.body.as_ref());
+    let def = |v: Value| match v {
+        Value::Inst(id) => body.and_then(|b| b.insts.get(id)).map(|i| &i.kind),
+        _ => None,
+    };
+    // The extension `v` is, and the flag that lets its operand's sum be taken apart.
+    let (mut at, exact) = match def(v) {
+        Some(InstKind::Cast {
+            op: CastOp::ZExt,
+            v,
+        }) => (*v, IntFlags::NUW),
+        Some(InstKind::Cast {
+            op: CastOp::SExt,
+            v,
+        }) => (*v, IntFlags::NSW),
+        _ => (v, IntFlags::NONE),
+    };
+    let konst = |v: Value| match exact {
+        IntFlags::NUW => e.module.int(v).and_then(|k| i64::try_from(k).ok()),
+        _ => e.module.signed_int(v),
+    };
+    let mut past = 0;
+    if let Some(InstKind::BinOp {
+        op, a, b, flags, ..
+    }) = def(at)
+    {
+        let exact = flags.contains(exact);
+        let apart = match (op, konst(*a), konst(*b)) {
+            (IntOp::Add, _, Some(k)) if exact => Some((*a, k)),
+            (IntOp::Sub, _, Some(k)) if exact => k.checked_neg().map(|k| (*a, k)),
+            // The multiples go down from the constant.
+            (IntOp::Sub, Some(k), _) if exact => Some((*b, k)),
+            // The constant's bits are ones the other operand has none of.
+            (IntOp::Or, _, Some(k)) => {
+                let free = low_zeros(e, *a, depth, STRIDE_LOG_CAP);
+                (0..1 << free).contains(&k).then_some((*a, k))
+            }
+            _ => None,
+        };
+        if let Some((other, k)) = apart {
+            (at, past) = (other, k);
+        }
+    }
+    let stride = match def(at) {
+        Some(InstKind::BinOp {
+            op: IntOp::Mul,
+            flags,
+            b,
+            ..
+        }) if flags.contains(exact) => e.module.int(*b).filter(|k| *k > 0),
+        _ => None,
+    };
+    let twos = || 1 << low_zeros(e, at, depth, STRIDE_LOG_CAP);
+    (past, stride.unwrap_or_else(twos))
+}
+
 /// The dense index of a pointer-typed argument or instruction.
 const NONE: u32 = u32::MAX;
 
@@ -1071,8 +1363,8 @@ struct Cx<'a> {
     abi: AbiIndex,
     /// The GEPs into array fields ([`array_geps`]), with each one's extent, sorted.
     array_geps: Vec<(InstId, i64)>,
-    /// The handle words merged at a join ([`WordWebs`]).
-    words: WordWebs,
+    /// What each GEP's run-time indices are known to be ([`indices`]), sorted.
+    indices: Vec<(InstId, Indices)>,
 }
 
 impl Cx<'_> {
@@ -1431,12 +1723,110 @@ impl<'a> Cx<'a> {
     /// The current fact of pointer operand `v` (bottom for one not yet computed).
     fn get(&mut self, v: Value, m: &mut Meter) -> Result<PtrFact, Error> {
         match v {
-            Value::Const(c) => self.const_fact(c, m),
+            Value::Const(c) => {
+                let f = self.const_fact(c, m)?;
+                Ok(self.summed(f))
+            }
             _ => Ok(self
                 .ptr_index(v)
                 .and_then(|i| self.facts.get(i).copied())
                 .unwrap_or(PtrFact::BOTTOM)),
         }
+    }
+
+    /// Fact `f` as this analysis holds it: with sums only where it follows them, and where the
+    /// value may address an alloca.
+    fn summed(&self, f: PtrFact) -> PtrFact {
+        let alloca = |r: &Root| matches!(r, Root::Alloca(_));
+        let sum = match self.cells.fine && self.sets.get(f.roots).iter().any(alloca) {
+            true => f.sum,
+            false => Sums::NONE,
+        };
+        PtrFact { sum, ..f }
+    }
+
+    /// The offsets in alloca `a` of a pointer with fact `f` that may address it.
+    fn sum_in(&self, a: InstId, f: PtrFact) -> Sum {
+        self.sets.sums.of(f.sum, a)
+    }
+
+    /// `of` with each alloca's offsets as `op` makes them. One work unit per alloca.
+    fn each_sum(
+        &mut self,
+        of: Sums,
+        m: &mut Meter,
+        op: impl Fn(&Self, Sum) -> Sum,
+    ) -> Result<Sums, Error> {
+        let list = match of {
+            Sums::One(sum) => return Ok(Sums::One(op(self, sum))),
+            Sums::Each(list) => self.sets.sums.get(list),
+        };
+        m.tick(list.len() as u32)?;
+        let list = list.iter().map(|(a, sum)| (*a, op(self, *sum))).collect();
+        self.sets.sums.hold(list, m)
+    }
+
+    /// Whether `new`'s offsets in some alloca `old` may address too are others.
+    fn sums_moved(&self, old: PtrFact, new: PtrFact) -> bool {
+        new.sum != old.sum
+            && cells::allocas(self.sets.get(old.roots))
+                .into_iter()
+                .any(|a| self.sum_in(a, old) != self.sum_in(a, new))
+    }
+
+    /// The offsets of `getelementptr src_ty, base, idx..`, instruction `id`, over a base at `base`.
+    /// A run-time index that lies in its array in every run, or that lowering holds to it
+    /// ([`Provenance::held_geps`]), adds at most that array's length less one of its step; any
+    /// other any number.
+    fn gep_sum(
+        &self,
+        (id, inside): (InstId, bool),
+        base: Sum,
+        src_ty: TypeId,
+        idx: &[Value],
+    ) -> Sum {
+        let known = indices_of(&self.indices, id);
+        let direct = self.array_geps.binary_search_by_key(&id, |(g, _)| *g);
+        let held = known.named && direct.is_ok();
+        let mut sum = base;
+        let mut met = 0u32;
+        for step in self.e.module.gep_steps(self.layouts, src_ty, idx) {
+            let (index, konst, elem, over) = match step {
+                None => return Sum::ANY,
+                Some(Step::Field(offset)) => {
+                    sum = sum.moved(i64::try_from(offset).ok());
+                    continue;
+                }
+                Some(Step::Elements {
+                    index,
+                    konst,
+                    elem,
+                    over,
+                }) => (index, konst, elem, over),
+            };
+            let Some(scale) = self.layouts.alloc_size(elem) else {
+                return Sum::ANY;
+            };
+            if let Some(k) = konst {
+                let by = i64::try_from(scale).ok().and_then(|s| k.checked_mul(s));
+                sum = sum.moved(by);
+                continue;
+            }
+            let most = match over {
+                Over::Array(len) => len.checked_sub(1),
+                _ => None,
+            };
+            let bounded = known.inside || (known.lined && met > 0) || held;
+            met += 1;
+            sum = match most.filter(|_| bounded) {
+                Some(most) => sum.added(scale, Some(most)),
+                None => {
+                    let term = Term::of(self.e, index, scale, inside);
+                    sum.moved(term.konst).added(term.step, None)
+                }
+            };
+        }
+        sum
     }
 
     /// The fact of a pointer constant, computed once. The constant graph is acyclic with
@@ -1542,7 +1932,8 @@ impl<'a> Cx<'a> {
         if base == PtrFact::BOTTOM {
             return Ok(PtrFact::BOTTOM);
         }
-        let range = match (base.range, delta, strides.is_empty()) {
+        let fixed = strides.is_empty();
+        let range = match (base.range, delta, fixed) {
             (OffsetRange::Empty, _, _) => OffsetRange::Empty,
             (OffsetRange::Span { lo, hi }, Some(d), true) => {
                 match (lo.checked_add(d), hi.checked_add(d)) {
@@ -1575,20 +1966,22 @@ impl<'a> Cx<'a> {
             (Shape::Top, _, _) => Shape::Top,
         };
         let align = base.align.min(gep_twos(self.e, self.layouts, src_ty, idx));
+        // The sums are the transfer's to say ([`Cx::gep_sum`]).
         Ok(PtrFact {
             roots: base.roots,
             range,
             shape,
             align,
+            sum: Sums::NONE,
         })
     }
 
     /// The fact of GEP `id` into an array field ([`array_geps`]) over `base` whose roots are
-    /// stack allocations only: its offsets are its constant displacement plus at most the array
-    /// field's bytes past its first element; `f`, the unbounded fact, for any other GEP. Lowering
-    /// sends such a GEP's private-arena access to the sink where a run-time index is past its array
-    /// (`lower::access::local`), and a typed object's access never leaves its levels
-    /// (`memory::alloca`), so no run reaches past the field.
+    /// stack allocations only, where its indices name elements of their arrays
+    /// ([`Indices::named`]): its offsets are its constant displacement plus at most the array
+    /// field's bytes past its first element; `f`, the unbounded fact, for any other GEP. Where an
+    /// index may be past its array lowering sends the access to the sink ([`Provenance::held_geps`]),
+    /// so no run reaches past the field.
     fn array_bound(
         &self,
         id: InstId,
@@ -1603,6 +1996,9 @@ impl<'a> Cx<'a> {
         let extent = self.array_geps.get(k).map_or(0, |(_, x)| *x);
         let roots = self.sets.get(base.roots);
         if roots.is_empty() || !roots.iter().all(|r| matches!(r, Root::Alloca(_))) {
+            return Ok(f);
+        }
+        if !indices_of(&self.indices, id).named {
             return Ok(f);
         }
         let OffsetRange::Span { lo, hi } = base.range else {
@@ -1621,66 +2017,18 @@ impl<'a> Cx<'a> {
         Ok(PtrFact { range, ..f })
     }
 
-    /// Whether a handle of `fact` is one a word web may hold the bits of, read from `source`:
-    /// a load's address must be an element of a handle array; a `ptrtoint`'s pointer one of
-    /// handle parameters (removed ones included), constexpr samplers, and null. A handle loaded
-    /// from an array has the array's roots, which a `ptrtoint` of an element's address has too, so
-    /// a `ptrtoint` reaching an array's roots holds no known handle.
-    fn web_handle(&self, source: WordSource, fact: PtrFact) -> bool {
-        let roots = self.sets.get(fact.roots);
-        match source {
-            WordSource::Element(_) => self.abi.handle_arrays(roots).is_some(),
-            WordSource::Bits { .. } => roots.iter().all(|r| match r {
-                Root::Null => true,
-                Root::Param(p) => {
-                    self.abi.handle_array(*p).is_none()
-                        && (self.abi.absent(*p).is_some()
-                            || self
-                                .abi
-                                .binding(self.e, *p)
-                                .is_some_and(|b| b.role.handle().is_some()))
-                }
-                Root::Global(g) => self.e.static_samplers.iter().any(|(s, _)| s == g),
-                _ => false,
-            }),
-        }
-    }
-
-    /// The fact of a sink of word web `w` ([`WordWebs`]): the join of its sources' pointers'
-    /// facts while each is a handle ([`Cx::web_handle`]), else a pointer made from an integer.
-    /// A source not reached yet joins nothing; its flow edge revisits the sink once it is.
-    fn web_fact(&mut self, w: u32, m: &mut Meter) -> Result<PtrFact, Error> {
-        let mut f = PtrFact::BOTTOM;
-        let mut k = 0;
-        while let Some(&(_, s)) = self.words.sources(w).get(k) {
-            k += 1;
+    /// [`Provenance::held_geps`].
+    fn held_geps(&self, m: &mut Meter) -> Result<Vec<InstId>, Error> {
+        let mut out = Vec::new();
+        for &(id, _) in &self.array_geps {
             m.tick(1)?;
-            let o = self.get(s.ptr(), m)?;
-            if o == PtrFact::BOTTOM {
-                continue;
-            }
-            if !self.web_handle(s, o) {
-                let d = self.sets.single(Root::Dynamic, m)?;
-                return Ok(PtrFact::unknown(d));
-            }
-            f = self.join(f, o, m)?;
-        }
-        Ok(f)
-    }
-
-    /// Whether word web `w` holds handles once the facts are final: each of its sources is a
-    /// handle ([`Cx::web_handle`]).
-    fn web_holds_handles(&mut self, w: u32, m: &mut Meter) -> Result<bool, Error> {
-        let mut k = 0;
-        while let Some(&(_, s)) = self.words.sources(w).get(k) {
-            k += 1;
-            m.tick(1)?;
-            let o = self.get(s.ptr(), m)?;
-            if o != PtrFact::BOTTOM && !self.web_handle(s, o) {
-                return Ok(false);
+            let at = indices_of(&self.indices, id);
+            if at.named && !at.inside {
+                grow(&mut out, 1, m)?;
+                out.push(id);
             }
         }
-        Ok(true)
+        Ok(out)
     }
 
     /// The fact of a pointer loaded through device or constant pointer `ptr` of fact `f` when `f`'s
@@ -1733,13 +2081,12 @@ impl<'a> Cx<'a> {
             }
             // A pointer loaded from a forwarding cell is one of the pointers stored at its slot.
             if let Some(me) = self.ptr_index(Value::Inst(id)) {
-                if let Some(x) = self.cell_load(me as u32, f, m)? {
+                if let Some(x) = self.cell_load(id, me as u32, f, m)? {
                     return Ok(x);
                 }
             }
         }
-        // An integer round trip of a handle-array element is that element's handle, as a
-        // pointer load of it is.
+        // The integer round trip of a pointer loaded is that pointer.
         if let InstKind::Cast {
             op: CastOp::IntToPtr,
             v,
@@ -1757,20 +2104,17 @@ impl<'a> Cx<'a> {
                 if let Some(null) = self.loaded_through_null(ptr, f, m)? {
                     return Ok(null);
                 }
-                if self.abi.handle_arrays(self.sets.get(f.roots)).is_some() {
-                    return Ok(f);
-                }
                 // A pointer word read from a forwarding cell is one of the pointers stored at
                 // its slot, as a pointer load of it is.
-                let word = matches!(v, Value::Inst(l) if self.cells.word_loads.contains_key(l));
-                if let (true, Some(me)) = (word, self.ptr_index(Value::Inst(id))) {
-                    if let Some(x) = self.cell_load(me as u32, f, m)? {
+                let word = match v {
+                    Value::Inst(l) if self.cells.word_loads.contains_key(l) => Some(*l),
+                    _ => None,
+                };
+                if let (Some(l), Some(me)) = (word, self.ptr_index(Value::Inst(id))) {
+                    if let Some(x) = self.cell_load(l, me as u32, f, m)? {
                         return Ok(x);
                     }
                 }
-            } else if let Some((w, WordMember::Sink)) = self.words.member(id) {
-                // A sink of a word web is one of the handles its sources hold.
-                return self.web_fact(w, m);
             }
         }
         Ok(match &inst.kind {
@@ -1782,11 +2126,17 @@ impl<'a> Cx<'a> {
                 src_ty,
                 base,
                 indices,
-                ..
+                inbounds,
             } => {
                 let b = self.get(*base, m)?;
                 let f = self.gep(b, *src_ty, indices)?;
-                self.array_bound(id, b, f, *src_ty, indices)?
+                let mut f = self.array_bound(id, b, f, *src_ty, indices)?;
+                if self.cells.fine && f != PtrFact::BOTTOM {
+                    f.sum = self.each_sum(b.sum, m, |cx, base| {
+                        cx.gep_sum((id, *inbounds), base, *src_ty, indices)
+                    })?;
+                }
+                f
             }
             InstKind::Phi { incoming, .. } => {
                 let mut f = PtrFact::BOTTOM;
@@ -1979,14 +2329,15 @@ impl<'a> Cx<'a> {
     }
 
     fn join(&mut self, a: PtrFact, b: PtrFact, m: &mut Meter) -> Result<PtrFact, Error> {
+        let (a, b) = (self.summed(a), self.summed(b));
         a.join(b, &mut self.sets, m)
     }
 }
 
-/// Whether an access of type `a` at offset shape `shape` into an object of type `obj` (an array
-/// of the allocated type) is a typed access chain: an exact subobject, or one dynamic element index
-/// over each of the array levels whose element sizes are the strides (`alloca::path`, which the
-/// access family lowers with).
+/// The access chain of an access of type `a` at offset shape `shape` into an object of type `obj`
+/// (an array of the allocated type), where one names it: an exact subobject, or one dynamic element
+/// index over each of the array levels whose element sizes are the strides (`alloca::path`, which
+/// the access family lowers with).
 fn typed_access(
     e: &Entry,
     layouts: &TypeLayouts,
@@ -1994,10 +2345,8 @@ fn typed_access(
     count: u64,
     shape: Shape,
     a: TypeId,
-) -> bool {
-    shape
-        .known()
-        .is_some_and(|s| alloca::path(e, layouts, obj, count, s, a).is_some())
+) -> Option<TypedPath> {
+    alloca::path(e, layouts, obj, count, shape.known()?, a)
 }
 
 /// The handle class of the parameter entry binding `b` binds when it is an array of resource
@@ -2179,15 +2528,12 @@ pub(crate) fn object_handle_load(
     (bytes == u64::from(member_element_size(mem))).then_some(h)
 }
 
-/// The byte size of one element of argument-buffer member `mem`, the stride between its
+/// The byte size of one element of argument-buffer member `mem`, the least stride between its
 /// elements: its own size for a member array (`array_len` elements) or a single member, and one
-/// handle's for an `array<texture…, N>` or `array<sampler, N>` member, which
-/// `air.struct_type_info` records as one member of all `N` handles whose role's location count is
-/// `N`.
+/// handle's for an `array<texture…, N>` or `array<sampler, N>` member and for an array of them
+/// (`array<texture2d<float>, 3> maps[2]`), which `air.struct_type_info` records as one member of
+/// all `N` handles whose role's location count is `N`.
 pub(crate) fn member_element_size(mem: &crate::air::abi::Member) -> u32 {
-    if mem.array_len >= 1 {
-        return mem.size;
-    }
     let count = match &mem.kind {
         MemberKind::Indirect(arg) => match &arg.role {
             ParamRole::Texture(t) => Some(t.location.count),
@@ -2197,7 +2543,9 @@ pub(crate) fn member_element_size(mem: &crate::air::abi::Member) -> u32 {
         _ => None,
     };
     match count {
-        Some(AbiInt::Const(n)) if n > 1 && mem.size.is_multiple_of(n) => mem.size / n,
+        Some(AbiInt::Const(n)) if n > 1 && mem.size == n.saturating_mul(HANDLE_BYTES) => {
+            HANDLE_BYTES
+        }
         _ => mem.size,
     }
 }
@@ -2298,7 +2646,86 @@ fn uf_len(i: usize) -> Result<u32, Error> {
 
 /// Run the provenance analysis over `e`; an argument buffer's command-buffer field holds its word,
 /// plain data (`objects`).
+///
+/// One slot group of the pointer cells ([`CellFacts::groups`]) holds its textures or samplers in one
+/// form, so where it may hold an argument buffer's handle and a load reads only slots', the analysis
+/// runs again with that load's handles `Dynamic` too ([`slot_loads`]): each then reads what the
+/// group's stores write, an argument buffer's handle or a slot's as one.
 pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Provenance, Error> {
+    let mut heap = BTreeSet::new();
+    loop {
+        let before = m.ledger();
+        let found = round(e, layouts, heap.clone(), m)?;
+        let mut more = slot_loads(e, &found, m)?;
+        more.retain(|load| !heap.contains(load));
+        if more.is_empty() {
+            return Ok(found);
+        }
+        drop(found);
+        m.release(usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(usize::MAX));
+        m.charge(more.len().saturating_mul(map_entry_bytes::<InstId, ()>()))?;
+        heap.extend(more);
+    }
+}
+
+/// The loads of textures and samplers from pointer cells that read only slots' handles, in the slot
+/// groups where another load may read, or a store writes, an argument buffer's.
+fn slot_loads(e: &Entry, found: &Provenance, m: &mut Meter) -> Result<Vec<InstId>, Error> {
+    let body = (e.module.func(e.func).and_then(|f| f.body.as_ref()))
+        .ok_or_else(|| invariant("the entry function has no body"))?;
+    // Whether handle `v` may be an argument buffer's; `None` of any other pointer.
+    let dynamic = |v: Value| {
+        let v = found.values.id(v)?;
+        let i = (found.facts.binary_search_by_key(&v, |(k, _)| *k)).ok()?;
+        let class = found.classes.get(i)?;
+        let (_, f) = found.facts.get(i)?;
+        let roots = found.sets.get(f.roots);
+        matches!(
+            class,
+            Class::Handle(HandleClass::Texture | HandleClass::Sampler)
+        )
+        .then(|| roots.binary_search(&Root::Dynamic).is_ok())
+    };
+    // Each access: its group, a load, and whether its handle may be an argument buffer's.
+    let mut accesses: Vec<(InstId, Option<InstId>, bool)> = Vec::new();
+    for (&at, &group) in &found.cells.groups {
+        m.tick(1)?;
+        let (load, v) = match body.insts.get(at).map(|i| &i.kind) {
+            Some(InstKind::Load { .. }) => {
+                let read = found.cells.words.get(&at).copied().unwrap_or(at);
+                (Some(at), Value::Inst(read))
+            }
+            Some(InstKind::Store { val, .. }) => (None, found.cells.bits_of(*val).unwrap_or(*val)),
+            _ => continue,
+        };
+        if let Some(dynamic) = dynamic(v) {
+            grow(&mut accesses, 1, m)?;
+            accesses.push((group, load, dynamic));
+        }
+    }
+    accesses.sort_unstable();
+    let mut out = Vec::new();
+    for group in accesses.chunk_by(|a, b| a.0 == b.0) {
+        if group.iter().any(|(_, _, dynamic)| *dynamic) {
+            out.extend(
+                group
+                    .iter()
+                    .filter(|(_, _, d)| !d)
+                    .filter_map(|(_, load, _)| *load),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// One run of [`analyze`], the loads `heap` from pointer cells reading `Dynamic` handles beside the
+/// ones stored there.
+fn round(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    heap: BTreeSet<InstId>,
+    m: &mut Meter,
+) -> Result<Provenance, Error> {
     let func = e
         .module
         .func(e.func)
@@ -2363,8 +2790,9 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         words_of_threadgroup: Vec::new(),
         abi: AbiIndex::of(e, m)?,
         array_geps: array_geps(e, layouts, body, m)?,
-        words: words::webs(e, layouts, body, m)?,
+        indices: indices(e, layouts, body, m)?,
     };
+    cx.cells.heap = heap;
     for &t in &param_tys {
         cx.check_ty(t)?;
     }
@@ -2414,7 +2842,7 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
             cx.words_of_threadgroup.push(v);
         }
     }
-    let (extracts, webs) = (&cx.extracts, &cx.words);
+    let extracts = &cx.extracts;
     let of_threadgroup = &cx.words_of_threadgroup;
     let flow = |id: InstId, inst: &Inst, f: &mut dyn FnMut(Value)| match &inst.kind {
         InstKind::ExtractValue { .. } => {
@@ -2424,7 +2852,7 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         }
         InstKind::Gep { base, .. } => f(*base),
         // A load through a handle-array parameter reads its operand's fact (`transfer`), and so
-        // does an integer round trip of one, and a sink of a word web its sources' pointers'.
+        // does an integer round trip of one.
         InstKind::Load { ptr, .. } => f(*ptr),
         InstKind::Cast {
             op: CastOp::IntToPtr,
@@ -2432,8 +2860,6 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         } => {
             if let Some(ptr) = round_trip(e, layouts, body, *v, inst.ty) {
                 f(ptr)
-            } else if let Some((w, WordMember::Sink)) = webs.member(id) {
-                webs.sources(w).iter().for_each(|(_, s)| f(s.ptr()));
             }
             // One made of an integer in a function that makes integers of others is any of them.
             if cx.space_of(inst.ty) == Some(AddrSpace::Threadgroup) {
@@ -2514,7 +2940,8 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
     }
 
     // The fixpoint, in rounds: every alloca forwards until the verification of a round's facts
-    // opens it or makes it a pool; a second failed verification opens every alloca.
+    // opens it or makes it a pool; a second failed verification opens every alloca (a fourth, where
+    // cells fold).
     let flow = Flow {
         start: &start,
         users: &users,
@@ -2530,22 +2957,37 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         let verdict = cells::verify(&mut cx, body, m)?;
         if verdict.holds() {
             m.release(verdict.bytes());
+            // A pointer that only a forwarding cell can hold and none does: once more, with the
+            // cells whose elements repeat folded (`cells`, **The second analysis**).
+            if cells::loses(&mut cx, body, m)? && cells::fold(&mut cx, body, m)? {
+                failures = 0;
+                continue;
+            }
             break;
         }
         failures += 1;
-        if failures >= 2 {
+        if failures >= cx.cells.rounds() {
             cx.cells.facts.all_open = true;
         } else {
             for &a in &verdict.open {
                 m.charge(map_entry_bytes::<InstId, ()>())?;
                 cx.cells.facts.open.insert(a);
-                if cx.cells.facts.pooled.remove(&a) {
-                    m.release(map_entry_bytes::<InstId, ()>());
+                for pools in [&mut cx.cells.facts.pooled, &mut cx.cells.facts.mixed] {
+                    if pools.remove(&a) {
+                        m.release(map_entry_bytes::<InstId, ()>());
+                    }
                 }
             }
-            for &a in &verdict.pooled {
-                m.charge(map_entry_bytes::<InstId, ()>())?;
-                cx.cells.facts.pooled.insert(a);
+            for a in &verdict.unfolded {
+                cx.cells.unfold(*a, m);
+            }
+            for &(a, mixed) in &verdict.pooled {
+                let facts = &mut cx.cells.facts;
+                for (pools, holds) in [(&mut facts.pooled, true), (&mut facts.mixed, mixed)] {
+                    if holds && pools.insert(a) {
+                        m.charge(map_entry_bytes::<InstId, ()>())?;
+                    }
+                }
             }
         }
         m.release(verdict.bytes());
@@ -2592,22 +3034,15 @@ fn classify(
     let static_sampler = |g: GlobalId| e.static_samplers.iter().any(|(s, _)| *s == g);
     let encoded = objects::encoded(&e.structs, body, m)?;
 
-    // Which word webs hold handles, read once from the final facts.
-    let webs = cx.words.count();
-    let mut handle_webs: Vec<bool> = Vec::new();
-    m.reserve_exact(&mut handle_webs, webs as usize)?;
-    for web in 0..webs {
-        handle_webs.push(cx.web_holds_handles(web, m)?);
-    }
     let mut w = Walk {
         cx: &mut cx,
         classes,
         uses: &mut uses,
         static_sampler: &static_sampler,
         slots: Vec::new(),
+        declared: Vec::new(),
         encoded,
         marked: HashMap::new(),
-        handle_webs,
     };
     let mut operands = Vec::new();
     for (b, block) in body.blocks.iter() {
@@ -2623,8 +3058,8 @@ fn classify(
     }
     // A cell slot's loads are the pointers stored there: one class.
     w.join_slot_classes(m)?;
+    w.settle_declared(m)?;
     m.release(w.marked.len().saturating_mul(MARKED_ENTRY_BYTES));
-    m.release(w.handle_webs.len() * std::mem::size_of::<bool>());
     // Merges: every root of a multi-root set is merged. Each set is walked once, however many
     // pointers name it, one work unit per pointer and per root.
     let sets = w.cx.sets.len();
@@ -2668,7 +3103,19 @@ fn classify(
     cx.cells.facts.spilled = spilled;
     let mut facts = Vec::new();
     m.reserve_exact(&mut facts, n)?;
-    facts.extend(cx.ptr_values.iter().copied().zip(cx.facts.iter().copied()));
+    // The sums are this analysis's own.
+    cx.sets.sums.clear(m);
+    let whole = |f: &PtrFact| PtrFact {
+        sum: Sums::NONE,
+        ..*f
+    };
+    facts.extend(
+        cx.ptr_values
+            .iter()
+            .copied()
+            .zip(cx.facts.iter().map(whole)),
+    );
+    let held_geps = cx.held_geps(m)?;
     Ok(Provenance {
         values,
         sets: cx.sets,
@@ -2678,8 +3125,8 @@ fn classify(
         uses,
         cells: cx.cells.facts,
         abi: cx.abi,
-        array_geps: cx.array_geps,
-        words: cx.words,
+        held_geps,
+        indices: cx.indices,
     })
 }
 
@@ -2705,14 +3152,16 @@ fn fixpoint(
     let bare = |err: Error| (err, None);
     let metered = |err: crate::air::error::Error| (Error::from(err), None);
     cx.facts.fill(PtrFact::BOTTOM);
+    cx.sets.sums.clear(m);
     cx.changes.fill(0);
     cx.cells.reset(m);
     for (i, _) in param_tys.iter().enumerate() {
         let v = Value::Arg(crate::air::ir::ArgIdx::new(i as u32));
         if let Some(p) = cx.ptr_index(v) {
             let s = cx.sets.single(Root::Param(i as u32), m).map_err(bare)?;
+            let of = cx.summed(PtrFact::at(s, 0));
             if let Some(f) = cx.facts.get_mut(p) {
-                *f = PtrFact::at(s, 0);
+                *f = of;
             }
         }
     }
@@ -2764,7 +3213,8 @@ fn fixpoint(
                 .insts
                 .get(id)
                 .ok_or_else(|| bare(invariant("an instruction out of range")))?;
-            let mut new = cx.transfer(id, inst, m).map_err(|err| (err, Some(id)))?;
+            let new = cx.transfer(id, inst, m).map_err(|err| (err, Some(id)))?;
+            let mut new = cx.summed(new);
             let old = cx.facts.get(i).copied().unwrap_or(PtrFact::BOTTOM);
             // Monotone: never lose what an earlier visit found.
             new = cx.join(old, new, m).map_err(bare)?;
@@ -2773,7 +3223,8 @@ fn fixpoint(
             }
             // Only the offsets widen, so only their changes count: the alignment falls at most
             // `ALIGN_LOG_CAP` times on its own.
-            let moved = new.range != old.range || new.shape != old.shape;
+            let further = cx.sums_moved(old, new);
+            let moved = new.range != old.range || new.shape != old.shape || further;
             let changes = cx
                 .changes
                 .get(i)
@@ -2787,6 +3238,7 @@ fn fixpoint(
                 if new.shape != Shape::Empty {
                     new.shape = Shape::Top;
                 }
+                new.sum = (cx.each_sum(new.sum, m, |_, sum| sum.widened())).map_err(bare)?;
             }
             if let Some(c) = cx.changes.get_mut(i) {
                 *c = changes;
@@ -2847,26 +3299,15 @@ struct Walk<'c, 'a> {
     /// The pointers stored into and loaded from each forwarding cell slot: `(cell, slot, pointer,
     /// the store or load that moves it)`.
     slots: Vec<(InstId, Slot, Value, InstId)>,
+    /// The loads of members declared a texture or a sampler, by pointer index, and which.
+    declared: Vec<(usize, HandleClass)>,
     /// The instructions whose value an encoder operation takes ([`objects::encoded`]).
     encoded: BTreeSet<InstId>,
     /// The marks each root set has been given ([`Walk::mark`]), charged per entry.
     marked: HashMap<RootSetId, u8>,
-    /// By word web, whether it holds handles ([`Cx::web_holds_handles`]).
-    handle_webs: Vec<bool>,
 }
 
 impl Walk<'_, '_> {
-    /// The word web instruction `id` is a member of, and what it is there, when the web holds
-    /// handles.
-    fn handle_web(&self, id: InstId) -> Option<(u32, WordMember)> {
-        let (w, k) = self.cx.words.member(id)?;
-        self.handle_webs
-            .get(w as usize)
-            .copied()
-            .unwrap_or(false)
-            .then_some((w, k))
-    }
-
     fn is_ptr(&self, v: Value) -> bool {
         self.cx
             .value_ty(v)
@@ -2975,8 +3416,10 @@ impl Walk<'_, '_> {
             }
             let typed = single
                 && match (plain, r) {
-                    (Some(a), Root::Alloca(al)) => self.alloca_typed(al, fact.shape, a),
-                    (Some(a), Root::Global(g)) => self.global_typed(g, fact.shape, a),
+                    (Some(a), Root::Alloca(al)) => {
+                        self.alloca_typed(al, (ptr, fact.shape), a, m)?
+                    }
+                    (Some(a), Root::Global(g)) => self.global_typed(g, (ptr, fact.shape), a, m)?,
                     _ => false,
                 };
             let u = root_use(self.uses, r, m)?;
@@ -2998,7 +3441,15 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    fn alloca_typed(&self, al: InstId, shape: Shape, a: TypeId) -> bool {
+    /// Whether an access of type `a` through `ptr`, at `shape` in alloca `al`, is one a typed object
+    /// makes.
+    fn alloca_typed(
+        &mut self,
+        al: InstId,
+        (ptr, shape): (Value, Shape),
+        a: TypeId,
+        m: &mut Meter,
+    ) -> Result<bool, Error> {
         let e = self.cx.e;
         let Some(InstKind::Alloca { ty, count, .. }) = e
             .module
@@ -3007,33 +3458,104 @@ impl Walk<'_, '_> {
             .and_then(|b| b.insts.get(al))
             .map(|i| &i.kind)
         else {
-            return false;
+            return Ok(false);
         };
         let Some(count) = self
             .cx
             .const_index(*count)
             .and_then(|c| u64::try_from(c).ok())
         else {
-            return false;
+            return Ok(false);
         };
         // An access of a simdgroup matrix's held elements is typed too: the plan holds such an
         // alloca typed only when its matrices hold fragments (`memory::fragment`).
-        typed_access(e, self.cx.layouts, *ty, count, shape, a)
-            || shape.known().is_some_and(|s| {
-                alloca::fragment_path(e, self.cx.layouts, *ty, count, s, a).is_some()
-            })
+        let path = typed_access(e, self.cx.layouts, *ty, count, shape, a).or_else(|| {
+            let shape = shape.known()?;
+            alloca::fragment_path(e, self.cx.layouts, *ty, count, shape, a).map(|(path, ..)| path)
+        });
+        self.stays(ptr, path, m)
     }
 
-    fn global_typed(&self, g: GlobalId, shape: Shape, a: TypeId) -> bool {
+    /// [`alloca_typed`](Self::alloca_typed) of constant global `g`.
+    fn global_typed(
+        &mut self,
+        g: GlobalId,
+        (ptr, shape): (Value, Shape),
+        a: TypeId,
+        m: &mut Meter,
+    ) -> Result<bool, Error> {
         let e = self.cx.e;
         let Some(global) = e.module.global(g) else {
-            return false;
+            return Ok(false);
         };
-        typed_access(e, self.cx.layouts, global.value_ty, 1, shape, a)
+        let path = typed_access(e, self.cx.layouts, global.value_ty, 1, shape, a);
+        self.stays(ptr, path, m)
+    }
+
+    /// Whether an access through `ptr` stays on `path` wherever in its object it lies: the path's
+    /// arrays hold all of the object, or each index of the `getelementptr`s from the last constant
+    /// offset to `ptr` is one of the elements of a level of its own ([`Indices::inside`]). Any other
+    /// access may reach another member, as a walk of a structure's bytes does.
+    fn stays(&mut self, ptr: Value, path: Option<TypedPath>, m: &mut Meter) -> Result<bool, Error> {
+        let Some(path) = path else { return Ok(false) };
+        if path.alone || path.dynamic().next().is_none() {
+            return Ok(true);
+        }
+        let e = self.cx.e;
+        let Some(body) = e.module.func(e.func).and_then(|f| f.body.as_ref()) else {
+            return Ok(false);
+        };
+        let mut levels: Vec<alloca::DynLevel> = path.dynamic().collect();
+        let mut at = ptr;
+        for _ in 0..=alloca::MAX_DYNAMIC {
+            m.tick(1)?;
+            if matches!(self.cx.get(at, m)?.shape, Shape::Exact(_)) {
+                return Ok(true);
+            }
+            let Value::Inst(i) = at else { return Ok(false) };
+            at = match body.insts.get(i).map(|i| &i.kind) {
+                Some(InstKind::Gep {
+                    base,
+                    src_ty,
+                    indices,
+                    ..
+                }) => {
+                    let (_, strides) = gep_displacement(e, self.cx.layouts, *src_ty, indices)?;
+                    let inside = indices_of(&self.cx.indices, i).inside;
+                    if !strides.is_empty() && !inside {
+                        return Ok(false);
+                    }
+                    for step in e.module.gep_steps(self.cx.layouts, *src_ty, indices) {
+                        let Some(Step::Elements {
+                            konst: None,
+                            elem,
+                            over: Over::Array(len),
+                            ..
+                        }) = step
+                        else {
+                            continue;
+                        };
+                        let stride = self.cx.layouts.alloc_size(elem);
+                        let level = levels.iter().position(|d| {
+                            Some(u64::from(d.stride)) == stride && u64::from(d.len) == len
+                        });
+                        let Some(level) = level else {
+                            return Ok(false);
+                        };
+                        levels.swap_remove(level);
+                    }
+                    *base
+                }
+                Some(InstKind::Cast { v, .. } | InstKind::Freeze(v)) => *v,
+                _ => return Ok(false),
+            };
+        }
+        Ok(false)
     }
 
     /// Record `v` as the pointer that instruction `id` stores or loads through `ptr` when `ptr`
-    /// addresses only forwarding cells; whether it does.
+    /// addresses only forwarding cells, which carry it ([`cells::CellFacts::carries`]); whether they
+    /// do.
     fn cell_slot(
         &mut self,
         id: InstId,
@@ -3043,16 +3565,15 @@ impl Walk<'_, '_> {
     ) -> Result<bool, Error> {
         let f = self.cx.get(ptr, m)?;
         let roots = self.cx.sets.get(f.roots);
-        if !self.cx.cells.facts.forwards(roots) {
+        if !self.cx.cells.facts.carries(roots, self.cx.in_thread(v)) {
             return Ok(false);
         }
         m.charge(map_entry_bytes::<InstId, ()>())?;
         self.cx.cells.facts.accesses.insert(id);
-        let slot = Slot::of(f.range);
         let cells = cells::allocas(roots);
         grow(&mut self.slots, cells.len(), m)?;
         for a in cells {
-            self.slots.push((a, slot, v, id));
+            self.slots.push((a, self.cx.place(a, f), v, id));
         }
         Ok(true)
     }
@@ -3151,10 +3672,10 @@ impl Walk<'_, '_> {
                 let Some(&(dst, src, len)) = self.cx.cells.copies.get(i) else {
                     break;
                 };
-                let Some(ends) = self.cx.copy_endpoints(dst, src, m)? else {
+                let Ok(len) = i64::try_from(len) else {
                     continue;
                 };
-                let Ok(len) = i64::try_from(len) else {
+                let Some(ends) = self.cx.copy_endpoints(dst, src, len, m)? else {
                     continue;
                 };
                 let mut moved: Vec<(InstId, Slot, Value, InstId)> = Vec::new();
@@ -3162,18 +3683,27 @@ impl Walk<'_, '_> {
                 let collected = (|| {
                     for &(a, slot, v, access) in &self.slots {
                         m.tick(1)?;
-                        if !ends.src.contains(&a) {
+                        let Some(from) = ends.src.iter().find(|s| s.cell == a) else {
                             continue;
-                        }
-                        let to = match slot {
-                            Slot::Any => Slot::Any,
-                            Slot::At(o) => match ends.image(o, len) {
-                                Some(t) => Slot::At(t),
-                                None => continue,
-                            },
                         };
-                        for &b in &ends.dst {
-                            push_working(&mut moved, (b, to, v, access), &mut moved_bytes, m)?;
+                        for b in &ends.dst {
+                            let mut to = |t: Slot, m: &mut Meter| {
+                                push_working(
+                                    &mut moved,
+                                    (b.cell, t, v, access),
+                                    &mut moved_bytes,
+                                    m,
+                                )
+                            };
+                            match slot {
+                                Slot::Any => to(Slot::Any, m)?,
+                                Slot::At(o) => {
+                                    for x in from.held(o, len) {
+                                        m.tick(1)?;
+                                        to(b.slot(x), m)?;
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok::<(), Error>(())
@@ -3338,51 +3868,14 @@ impl Walk<'_, '_> {
             // structure through an integer). The conversion is lowered, or refused, by the family
             // of the operand's representation. Pointer bits stored only into forwarding cells are
             // the pointer's stores, which the stores mark.
-            // The bits of a handle a word web carries back to a handle are never observed.
             InstKind::Cast {
                 op: CastOp::PtrToInt,
                 ..
-            } if self.cx.cells.facts.bits.contains_key(&id) || self.handle_web(id).is_some() => {}
+            } if self.cx.cells.facts.bits.contains_key(&id) => {}
             InstKind::Cast {
                 op: CastOp::PtrToInt,
                 v,
             } => self.escape(*v, m)?,
-            // A sink of a word web that holds handles is one of them: the class of every
-            // handle-array element it may be, and of every handle whose bits it may be.
-            InstKind::Cast {
-                op: CastOp::IntToPtr,
-                ..
-            } if matches!(self.handle_web(id), Some((_, WordMember::Sink))) => {
-                let Some((web, _)) = self.handle_web(id) else {
-                    return Ok(());
-                };
-                let mut k = 0;
-                while let Some(&(_, s)) = self.cx.words.sources(web).get(k) {
-                    k += 1;
-                    m.tick(1)?;
-                    match s {
-                        WordSource::Element(p) => {
-                            let fact = self.cx.get(p, m)?;
-                            let roots = self.cx.sets.get(fact.roots);
-                            if let Some(class) = self.cx.abi.handle_arrays(roots) {
-                                self.seed(this, Class::Handle(class), m)?;
-                            }
-                        }
-                        WordSource::Bits { ptr, .. } => self.merge(this, ptr, m)?,
-                    }
-                }
-            }
-            // An integer round trip of a handle-array element is its handle.
-            InstKind::Cast {
-                op: CastOp::IntToPtr,
-                ..
-            } => {
-                let fact = self.cx.get(this, m)?;
-                let roots = self.cx.sets.get(fact.roots);
-                if let Some(class) = self.cx.abi.handle_arrays(roots) {
-                    self.seed(this, Class::Handle(class), m)?;
-                }
-            }
             InstKind::Cast {
                 op: CastOp::Bitcast,
                 v,
@@ -3449,7 +3942,8 @@ impl Walk<'_, '_> {
     }
 
     /// A pointer loaded from memory: a handle when the load reads an argument-buffer member
-    /// whose `air.struct_type_info` kind is a resource, an indirect-command object where an encoder
+    /// whose `air.struct_type_info` kind is a resource ([`Walk::settle_declared`] gives a texture's
+    /// and a sampler's), an indirect-command object where an encoder
     /// operation takes it.
     fn seed_loaded(&mut self, id: InstId, ptr: Value, m: &mut Meter) -> Result<(), Error> {
         let fact = self.cx.get(ptr, m)?;
@@ -3470,7 +3964,28 @@ impl Walk<'_, '_> {
             .and_then(|mem| mem.handle())
             .filter(|h| !is_object(*h) || self.encoded.contains(&id))
         {
-            self.seed(Value::Inst(id), Class::Handle(HandleClass::of_abi(h)), m)?;
+            let class = HandleClass::of_abi(h);
+            match (class, self.cx.ptr_index(Value::Inst(id))) {
+                (HandleClass::Texture | HandleClass::Sampler, Some(i)) => {
+                    grow(&mut self.declared, 1, m)?;
+                    self.declared.push((i, class));
+                }
+                _ => self.seed(Value::Inst(id), Class::Handle(class), m)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Give each load of a member declared a texture or a sampler that class where no use states
+    /// one. A texture, a sampler and an address of an argument buffer are each eight bytes, so a
+    /// program may keep any of them at a place it declares as another, and its uses say which.
+    fn settle_declared(&mut self, m: &mut Meter) -> Result<(), Error> {
+        for &(i, class) in &self.declared {
+            m.tick(1)?;
+            match self.classes.class_of(i, m)? {
+                Class::Byte | Class::Handle(HandleClass::Texture | HandleClass::Sampler) => {}
+                _ => self.classes.seed(i, Class::Handle(class), m)?,
+            }
         }
         Ok(())
     }
@@ -3478,13 +3993,18 @@ impl Walk<'_, '_> {
     /// Whether `v` is the word of one indirect-command object: a load of exactly its member's field,
     /// which encoder operations alone take ([`objects::encoded`]).
     fn names_object(&mut self, v: Value, m: &mut Meter) -> Result<bool, Error> {
+        match v {
+            Value::Inst(id) if self.encoded.contains(&id) => self.is_members_word(v, m),
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `v` is a load of exactly the field of a member that is an indirect-command object.
+    fn is_members_word(&mut self, v: Value, m: &mut Meter) -> Result<bool, Error> {
         let e = self.cx.e;
         let Value::Inst(id) = v else {
             return Ok(false);
         };
-        if !self.encoded.contains(&id) {
-            return Ok(false);
-        }
         let body = e.module.func(e.func).and_then(|f| f.body.as_ref());
         let Some(InstKind::Load { ptr, .. }) = body.and_then(|b| b.insts.get(id)).map(|i| &i.kind)
         else {
@@ -3552,10 +4072,18 @@ impl Walk<'_, '_> {
             match sig.param(i) {
                 Some(Operand::Handle(h)) => {
                     let class = HandleClass::of_kind(h);
-                    // A command buffer that is no field's own word is the eight bytes of one.
-                    let class = match class {
-                        HandleClass::Command if !self.names_object(arg, m)? => Class::Byte,
-                        _ => Class::Handle(class),
+                    // A command buffer that is no field's own word, and a pipeline state that is
+                    // none, one of an array the function indexes, is the eight bytes of one.
+                    let named = match class {
+                        HandleClass::Command => self.names_object(arg, m)?,
+                        HandleClass::ComputePipelineState | HandleClass::RenderPipelineState => {
+                            self.is_members_word(arg, m)?
+                        }
+                        _ => true,
+                    };
+                    let class = match named {
+                        true => Class::Handle(class),
+                        false => Class::Byte,
                     };
                     self.seed(arg, class, m)?;
                 }

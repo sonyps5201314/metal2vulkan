@@ -14,9 +14,16 @@
 //! - `set_stage_in_region` writes the region. `set_threadgroup_memory_length` and `set_barrier` are
 //!   facts alone. `clear_barrier` is nothing: a consumer that orders a command no program
 //!   ordered runs it right.
-//! - `reset` writes counts of 0 and a stage-in region of zeros; the command's slot words stay.
+//! - `set_compute_pipeline_state` writes the low 32 bits of the state's word beside the counts of
+//!   both forms ([`Records::state`]), where a consumer that runs commands of several states reads
+//!   which one a command has, and is a fact ([`RuntimeFact::EncodedDispatchState`]).
+//! - `copy_command` writes the dispatch over the command's, and the words of the slots both
+//!   buffers' commands hold. What no record holds of the copied command the consumer gives the
+//!   other ([`RuntimeFact::DispatchCopies`]).
+//! - `reset` writes counts of 0, no pipeline state's word and a stage-in region of zeros; the
+//!   command's slot words stay.
 
-use super::{put_words, value};
+use super::{command_at, copy_bytes, headers, put_words, value, wide};
 use crate::air::ir::{InstKind, Value, ValueId};
 use crate::error::Error;
 use crate::lower::arith::LoweredConst;
@@ -24,6 +31,7 @@ use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::{IndirectDispatchLayout as Records, GRID_TILE_THREADS, NONUNIFORM};
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
@@ -37,7 +45,7 @@ const LOOKED: usize = 64;
 
 /// The most threads of a threadgroup along an axis: Metal's, and what a region's nominal size
 /// holds.
-const MOST_SIDE: u32 = 1024;
+pub(super) const MOST_SIDE: u32 = 1024;
 
 /// The tiles a function's dispatch may run in, by the powers of two of their sides, each of
 /// [`GRID_TILE_THREADS`] threads: of those that launch as few, the first.
@@ -113,8 +121,9 @@ pub(super) fn integers(cx: &SelectCx<'_>, v: Value) -> Vec<Option<u32>> {
     }
 }
 
-/// States the threadgroup sizes that reach `size`, a dispatch's, of threads where `threads`.
-pub(super) fn state_sizes(cx: &mut SelectCx<'_>, size: Value, threads: bool) {
+/// The threadgroup sizes that reach `size` (a `uint3`), each once; `[None]` where one is no
+/// constant.
+pub(super) fn sizes(cx: &SelectCx<'_>, size: Value) -> Vec<Option<[u32; 3]>> {
     let of = |constant: LoweredConst| match constant {
         LoweredConst::Vector { lanes, .. } => {
             let sides = lanes.iter().map(|&n| u32::try_from(n).ok());
@@ -124,11 +133,15 @@ pub(super) fn state_sizes(cx: &mut SelectCx<'_>, size: Value, threads: bool) {
     };
     let found: Option<Vec<[u32; 3]>> =
         constants(cx, size).and_then(|all| all.into_iter().map(of).collect());
-    let sizes = match found {
+    match found {
         Some(all) => all.into_iter().map(Some).collect(),
         None => vec![None],
-    };
-    for size in sizes {
+    }
+}
+
+/// States the threadgroup sizes that reach `size`, a dispatch's, of threads where `threads`.
+pub(super) fn state_sizes(cx: &mut SelectCx<'_>, size: Value, threads: bool) {
+    for size in sizes(cx, size) {
         cx.facts
             .insert(RuntimeFact::EncodedDispatch { size, threads });
     }
@@ -152,13 +165,44 @@ pub(super) fn pair(cx: &SelectCx<'_>, a: Value, b: Value) -> Result<[ValueId; 2]
 }
 
 /// The three lanes of `v`.
-fn lanes(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, v: ValueId) -> BResult<[SValue; 3]> {
+pub(super) fn lanes(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    v: ValueId,
+) -> BResult<[SValue; 3]> {
     let v = cx.operand(fb, v)?;
     Ok([
         fb.composite_extract(v, &[0])?,
         fb.composite_extract(v, &[1])?,
         fb.composite_extract(v, &[2])?,
     ])
+}
+
+/// Whether a region holds a threadgroup of `size` threads along an axis, at most `most`
+/// ([`MOST_SIDE`]), and that side, 1 where it does not.
+pub(super) fn side_of(
+    fb: &mut FunctionBuilder<'_>,
+    size: SValue,
+    most: SValue,
+) -> BResult<(SValue, SValue)> {
+    let one = fb.u32_value(1)?;
+    let less = fb.binary(BinOp::ISub, size, one)?;
+    let held = fb.binary(BinOp::ULessThan, less, most)?;
+    Ok((held, fb.select(held, size, one)?))
+}
+
+/// `nominal`, a region's packed size, with `side` as its axis from bit `shift` on.
+pub(super) fn packed(
+    fb: &mut FunctionBuilder<'_>,
+    nominal: SValue,
+    side: SValue,
+    shift: u32,
+) -> BResult<SValue> {
+    let one = fb.u32_value(1)?;
+    let side = fb.binary(BinOp::ISub, side, one)?;
+    let at = fb.u32_value(shift)?;
+    let side = fb.binary(BinOp::ShiftLeftLogical, side, at)?;
+    fb.binary(BinOp::BitwiseOr, nominal, side)
 }
 
 /// `n / 2^k` rounded up, and whether `2^k` does not divide `n`.
@@ -246,9 +290,7 @@ pub(super) fn put_dispatch(
     let axes = in_threads.iter_mut().zip(&mut groups);
     for ((axis_threads, axis_groups), (size, shift)) in axes.zip(size.into_iter().zip([0, 10, 20]))
     {
-        let less = fb.binary(BinOp::ISub, size, one)?;
-        let held = fb.binary(BinOp::ULessThan, less, most)?;
-        let side = fb.select(held, size, one)?;
+        let (held, side) = side_of(fb, size, most)?;
         match threads {
             false => *axis_threads = fb.binary(BinOp::IMul, *axis_groups, side)?,
             true => {
@@ -263,10 +305,7 @@ pub(super) fn put_dispatch(
         let any = fb.binary(BinOp::INotEqual, *axis_groups, zero)?;
         runs = fb.binary(BinOp::LogicalAnd, runs, held)?;
         runs = fb.binary(BinOp::LogicalAnd, runs, any)?;
-        let side = fb.binary(BinOp::ISub, side, one)?;
-        let at = fb.u32_value(shift)?;
-        let side = fb.binary(BinOp::ShiftLeftLogical, side, at)?;
-        nominal = fb.binary(BinOp::BitwiseOr, nominal, side)?;
+        nominal = packed(fb, nominal, side, shift)?;
     }
     let mut tiled = tiles(fb, in_threads)?;
     for count in tiled.counts.iter_mut().chain(&mut groups) {
@@ -275,11 +314,15 @@ pub(super) fn put_dispatch(
     let flag = fb.u32_value(NONUNIFORM)?;
     let past = fb.select(tiled.past, flag, zero)?;
     let ragged = fb.binary(BinOp::IMul, ragged, flag)?;
-    let counts = |[x, y, z]: [SValue; 3]| [x, y, z, zero];
+    // The word past either's counts is the command's pipeline state's ([`put_state`]).
+    for (at, counts) in [
+        (Records::TILES_PAST_SLOTS, tiled.counts),
+        (Records::GROUPS_PAST_SLOTS, groups),
+    ] {
+        put_words(fb, stores, (past_slots, at), &counts)?;
+    }
     let [x, y, z] = in_threads;
     let words = [
-        (Records::TILES_PAST_SLOTS, counts(tiled.counts)),
-        (Records::GROUPS_PAST_SLOTS, counts(groups)),
         (
             Records::TILE_REGION_PAST_SLOTS,
             [zero, zero, zero, tiled.nominal],
@@ -307,6 +350,20 @@ pub(super) fn put_stage_in(
     put_words(fb, stores, at, &[x, y, z, w, h, d])
 }
 
+/// Puts in `stores` the pipeline state's word `state` (a `u32`), beside the counts of each form.
+pub(super) fn put_state(
+    fb: &mut FunctionBuilder<'_>,
+    past_slots: SValue,
+    state: SValue,
+    stores: &mut Vec<(SValue, SValue, u8)>,
+) -> BResult<()> {
+    for counts in [Records::TILES_PAST_SLOTS, Records::GROUPS_PAST_SLOTS] {
+        let at = (past_slots, counts + Records::STATE_PAST_COUNTS);
+        put_words(fb, stores, at, &[state])?;
+    }
+    Ok(())
+}
+
 /// Puts in `stores` the words of a reset.
 pub(super) fn put_reset(
     fb: &mut FunctionBuilder<'_>,
@@ -318,4 +375,43 @@ pub(super) fn put_reset(
     put_words(fb, stores, counts, &none)?;
     let region = (past_slots, Records::STAGE_IN_REGION_PAST_SLOTS);
     put_words(fb, stores, region, &none[..6])
+}
+
+/// Emit the copy of command `source` over command `target` (each a buffer's word and a command's
+/// index), where both indices lie below their buffer's capacity.
+pub(super) fn emit_copy(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    target: (SValue, SValue),
+    source: (SValue, SValue),
+) -> BResult<()> {
+    let to = headers(fb, target.0, &[])?;
+    let from = headers(fb, source.0, &[])?;
+    let (&[written, to_slots, _, to_stride], &[read, from_slots, _, from_stride]) =
+        (to.as_slice(), from.as_slice())
+    else {
+        return Err(cx.fail("an indirect command buffer's header without its words"));
+    };
+    let writes = fb.binary(BinOp::ULessThan, target.1, written)?;
+    let reads = fb.binary(BinOp::ULessThan, source.1, read)?;
+    let valid = fb.binary(BinOp::LogicalAnd, writes, reads)?;
+    let copy: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        let to = command_at(fb, target.0, target.1, to_stride)?;
+        let from = command_at(fb, source.0, source.1, from_stride)?;
+        let each = fb.u32_value(Records::SLOT_BYTES)?;
+        let to_bytes = fb.binary(BinOp::IMul, to_slots, each)?;
+        let from_bytes = fb.binary(BinOp::IMul, from_slots, each)?;
+        let fewer = fb.binary(BinOp::ULessThan, to_bytes, from_bytes)?;
+        let bytes = fb.select(fewer, to_bytes, from_bytes)?;
+        copy_bytes(fb, from, to, bytes)?;
+        let past = wide(fb, to_bytes)?;
+        let to = fb.binary(BinOp::IAdd, to, past)?;
+        let past = wide(fb, from_bytes)?;
+        let from = fb.binary(BinOp::IAdd, from, past)?;
+        let bytes = fb.u32_value(Records::PAST_SLOTS)?;
+        copy_bytes(fb, from, to, bytes)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    fb.if_(&mut (), valid, copy, None)?;
+    Ok(())
 }

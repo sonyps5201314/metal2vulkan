@@ -103,6 +103,7 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-coverage-loop",
             "drawn-coverage-outputs",
             "drawn-lost-writes",
+            "drawn-pdc-post-depth-coverage",
         ],
     ),
     (
@@ -130,7 +131,6 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-alv-levels",
             "drawn-bary-weights",
             "drawn-color-groups-fetch",
-            "drawn-coverage-loop",
             "drawn-debug-locals",
             "drawn-debug-locals-g",
             "drawn-dfk-dead-group",
@@ -172,6 +172,10 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-stage-io-tail",
             "drawn-tgp-composite",
             "drawn-zwd-shapes",
+            "patch-points-drawn-by-lot",
+            "patch-points-drawn-by-lot-without-optimization",
+            "stages-linked-by-lot",
+            "stages-linked-by-lot-without-optimization",
         ],
     ),
     (
@@ -179,6 +183,8 @@ const NOTICES: &[(Degradation, &[&str])] = &[
         &[
             "drawn-interpolants-chosen-a-pixel",
             "drawn-pull-model-interpolants",
+            "stages-linked-by-lot",
+            "stages-linked-by-lot-without-optimization",
         ],
     ),
     (
@@ -191,14 +197,17 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-rt6-first-vertex",
             "drawn-runtime-examples",
             "drawn-stage-io",
+            "stages-linked-by-lot",
+            "stages-linked-by-lot-without-optimization",
         ],
     ),
     (
         Degradation::ExtrapolatedInterpolation,
         &[
-            "drawn-coverage-loop",
             "drawn-interpolants-chosen-a-pixel",
             "drawn-pull-model-interpolants",
+            "stages-linked-by-lot",
+            "stages-linked-by-lot-without-optimization",
         ],
     ),
     (
@@ -240,6 +249,8 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-stage-io",
             "drawn-tgp-composite",
             "drawn-xrb-color2",
+            "stages-linked-by-lot",
+            "stages-linked-by-lot-without-optimization",
         ],
     ),
     (
@@ -328,9 +339,12 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-patch-base-instance",
             "drawn-patch-nil-textures",
             "drawn-patch-open-count",
+            "drawn-patch-points-unread",
             "drawn-patch-positions",
             "drawn-patch-quad-buffer",
             "drawn-patch-short-ids",
+            "patch-points-drawn-by-lot",
+            "patch-points-drawn-by-lot-without-optimization",
         ],
     ),
     (
@@ -339,9 +353,12 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-patch-base-instance",
             "drawn-patch-nil-textures",
             "drawn-patch-open-count",
+            "drawn-patch-points-unread",
             "drawn-patch-positions",
             "drawn-patch-quad-buffer",
             "drawn-patch-short-ids",
+            "patch-points-drawn-by-lot",
+            "patch-points-drawn-by-lot-without-optimization",
         ],
     ),
     (
@@ -350,9 +367,12 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-patch-base-instance",
             "drawn-patch-nil-textures",
             "drawn-patch-open-count",
+            "drawn-patch-points-unread",
             "drawn-patch-positions",
             "drawn-patch-quad-buffer",
             "drawn-patch-short-ids",
+            "patch-points-drawn-by-lot",
+            "patch-points-drawn-by-lot-without-optimization",
         ],
     ),
     (
@@ -396,6 +416,10 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "drawn-wlk-readers",
             "drawn-xrb-color2",
             "drawn-zws-compositor",
+            "stages-linked-by-lot",
+            "stages-linked-by-lot-without-optimization",
+            "pixels-drawn-by-lot",
+            "pixels-drawn-by-lot-without-optimization",
         ],
     ),
 ];
@@ -2141,7 +2165,9 @@ mod tests {
                 "{} is in two places",
                 case.name()
             );
-            case.states_what_runs("drawn-");
+            // A case of functions a script draws is named as the other cases drawn by lot are.
+            let by_lot = case.name().contains("-by-lot");
+            case.states_what_runs(if by_lot { "" } else { "drawn-" });
         }
         let authored = super::super::authored_draws::all();
         cases.extend(authored.iter().map(|case| case.name()));

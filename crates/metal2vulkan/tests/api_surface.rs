@@ -418,6 +418,7 @@ surface! {
         struct FunctionHandle O;
         struct IndirectDrawLayout O;
         struct IndirectDispatchLayout O;
+        struct IndirectMeshLayout O;
         struct RenderPipelineKeys N;
         struct RenderStageInputs N;
         enum RuntimeFact N;
@@ -573,6 +574,7 @@ surface! {
         fn second_plane_clear;
         fn second_plane_attachments;
         fn x_channel;
+        fn x_channel_renders;
         fn integer_channels_word;
         fn bicubic_texels_word;
         const BICUBIC_TEXELS_UNBOUND;
@@ -603,6 +605,8 @@ surface! {
     "metal::resource_word" => metal2vulkan::metal::resource_word {
         struct TextureWord E;
         struct ReservedYCbCrMatrix E;
+        struct TexelSwizzle E;
+        struct HandleLevels E;
     }
     "metal::sampler" => metal2vulkan::metal::sampler {
         struct SamplerUse N;

@@ -1,14 +1,11 @@
-//! What a runtime sampler's mip filter, LOD clamp, third address mode, comparison and reduction
-//! make Metal read.
+//! What a runtime sampler's mip filter, LOD clamp, third address mode and comparison make Metal
+//! read.
 //!
-//! `MTLSamplerDescriptor` has sixteen items and the suite reached seven of them. The nine it did
-//! not reach are the whole of the descriptor's **filtering** behaviour, and this module puts five
-//! of them to Metal through fixtures already in the tree: `mipFilter`, `lodMinClamp`,
-//! `rAddressMode`, `compareFunction` and `reductionMode`, the last recorded as the one thing Metal
-//! does with it on this oracle. Two more families close two enums the depth axis read short of
-//! their own values, `MTLSamplerBorderColor` at 1 of 3 and `MTLSamplerMinMagFilter` at 2 of 3.
-//!
-//! `lodBias` is asked too: the device this suite records on, an Apple GPU, adds none of it.
+//! These are the descriptor's **filtering** items, put to Metal through fixtures already in the
+//! tree: `mipFilter`, `lodMinClamp`, `rAddressMode`, `borderColor` and `compareFunction`. `lodBias` and
+//! `reductionMode` are not here: Metal's feature table starts both at Apple10, so what the device this
+//! suite records on, an Apple9, reads with one set is undefined. Nor is `MTLSamplerMinMagFilter`'s raw
+//! value 2, which no header or document of Metal's declares (`docs/API.md`'s accepted differences).
 //!
 //! Every row's observable is **a texel Metal filtered**, never a field read back. A sampler state
 //! is not observable; what it makes a sample return is.
@@ -89,51 +86,12 @@
 //! equality and `Greater` and `GreaterEqual` part there too — the one place four of these eight
 //! values are distinguishable at all.
 //!
-//! **`reduction`** — the same 2D fixture with a **linear** runtime sampler at a coordinate between
-//! four texel centres, so the footprint really is four texels with four different numbers in it,
-//! which is what a minimum or a maximum reduction would reduce. All three
-//! `MTLSamplerReductionMode` values are rows, and the recorded answer is that **Metal reduces by
-//! the weighted average whatever the mode**: `supportsSamplerReductionMode` is false on this
-//! oracle. So these three rows are a **mirror of each other by Metal's own measured behaviour**,
-//! not three distinguishable answers, and `tests::the_three_reductions_are_one_answer` asserts
-//! exactly that of the recorded bytes rather than leaving a reader to assume a sweep happened. The
-//! case still earns its place: it pins the agreement, so an implementation that *did* apply a
-//! minimum reduction here would diverge from Metal and be caught.
-//!
-//! **It is the one family here that cannot be falsified, and that is the finding.** Dropping
-//! `reduction_mode` from our leg's descriptor and replaying leaves the case `exact`, because
-//! neither Metal nor the runtime applies the mode on this device. So as a *comparison of
-//! behaviour on this oracle* these three rows compare nothing, and they are not claimed to: what
-//! they hold is the agreement, for a venue where one side might not.
-//!
 //! **`border`** — the same 3D fixture over an `RGBA8Unorm` texture, sampled through each of the
 //! two address modes that read a border with each of the three `MTLSamplerBorderColor` values.
 //! Four channels and not one: Metal fills a one-channel format's sample as `(r, 0, 0, 1)`, so
 //! transparent black and opaque black both read `0` in the only channel `R32Float` has and that
 //! format cannot part them. Three distinct answers of the three colours under **both** modes, and
 //! `ClampToZero` reads exactly what `ClampToBorderColor` reads for every one of the three.
-//!
-//! **`bias`** — the `mip` family's kernel and texture through a linear mip filter, a row a
-//! `lodBias`: half a level, one, two, and one below 0 over a `lodMinClamp` of 1, which a device that
-//! added it would read at level 0. An Apple GPU reads every row as the row of no bias.
-//!
-//! **`cubic`** — one row, a `Cubic` min and mag filter: `MTLSamplerMinMagFilter`'s raw value 2,
-//! which the SDK headers do not declare. The coordinates are a quarter of a texel past each
-//! texel's lower corner, where a nearest filter reads the lane's own texel and a filter of a wider
-//! footprint blends in its neighbours. Metal makes the state on every Mac measured, and what a
-//! sample through it reads is the Mac's. The case's own inputs on three Macs (jobs 85003
-//! and 85004), the runtime sampler's red channel at the sixteen lanes:
-//!
-//! | Mac | macOS | Red, lanes 0 to 15 |
-//! |---|---|---|
-//! | Apple M3 Max | 27.0.1 | 1, 1.75, 2.75, 3.75, 4, 4.75, 5.75, 6.75, 8, ..., 14.75: a filter of a wider footprint, the linear filter's values at these coordinates |
-//! | Radeon Pro 5300M | 26.7.1 | 1 to 16, each lane's own texel: nearest |
-//! | Intel UHD Graphics 630 | 26.7.1 | 1 to 16: nearest |
-//!
-//! The recording is the M3 Max's. The runtime filters such a state as nearest on every device,
-//! the x86 Macs' answer (`docs/API.md`'s accepted difference `CUBIC_AS_NEAREST`), so each lane's
-//! runtime red may also hold its own texel, the 5300M's and the 630's value. Lane 0's footprint
-//! reads texel (0, 0) alone at the clamped edge on all three Macs, so it compares exactly.
 //!
 //! # What is not here, and why
 //!
@@ -158,11 +116,11 @@
 //! # Nothing here can fault a GPU
 //!
 //! One compute pass a row, textures of at most `SIDE` by `SIDE` by `DEPTH`, read-only, two
-//! buffers a row, one thread a lane, no loop. Every coordinate the `mip`, `compare`, `reduction`
-//! and `cubic` families sample at is inside its texture; the `r-address` and `border` families'
-//! coordinates reach outside on purpose, which is what an address mode and a border are for.
+//! buffers a row, one thread a lane, no loop. Every coordinate the `mip` and `compare`
+//! families sample at is inside its texture; the `r-address` and `border` families' coordinates
+//! reach outside on purpose, which is what an address mode and a border are for.
 
-use crate::allowance::{Allowance, Justification, Loosening};
+use crate::allowance::Allowance;
 use crate::case::{
     call, made, Abort, Bindings, Case, Handle, Input, MetalSource, SamplerSpec, Side, TextureRole,
     TextureSpec,
@@ -172,10 +130,10 @@ use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
 use crate::replay::notice_allowance;
 use crate::texture::{TextureRequest, Upload};
-use crate::transcript::{ByteLayout, Element, FloatWidth, Gaps, Node, Observed, Sites, Value};
+use crate::transcript::{ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{
-    CompareFunction, PixelFormat, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
-    SamplerMipFilter, SamplerReductionMode, TextureType, TextureUsage,
+    CompareFunction, PixelFormat, SamplerAddressMode, SamplerBorderColor, SamplerMipFilter,
+    TextureType, TextureUsage,
 };
 
 /// The fixture whose slot kernels sample through the runtime sampler at `[[sampler(0)]]` beside a
@@ -274,7 +232,7 @@ fn chain_uploads<'a>(chain: &'a [Vec<u8>]) -> Vec<Upload<'a>> {
         .collect()
 }
 
-/// The mipmapped 2D texture the `mip` and `reduction` families sample, loaded with `uploads`.
+/// The mipmapped 2D texture the `mip` family samples, loaded with `uploads`.
 fn mipped_2d<'a>(uploads: &'a [Upload<'a>]) -> TextureRequest<'a> {
     TextureRequest::read_2d(PixelFormat::R32Float.as_raw(), SIDE, SIDE)
         .levels(LEVELS)
@@ -303,38 +261,6 @@ fn centres() -> Vec<[f32; 2]> {
             [
                 (x as f32 + 0.5) / SIDE as f32,
                 (y as f32 + 0.5) / SIDE as f32,
-            ]
-        })
-        .collect()
-}
-
-/// The accepted difference the `cubic` family's allowances name, by its slug.
-const CUBIC_AS_NEAREST: &str = "a-sampler-of-minfilter-or-magfilter-2-filters-as-nearest";
-
-/// The lanes of the `cubic` family whose nearest texel is not the M3 Max's answer, each with that
-/// texel's value: every lane but lane 0, whose footprint is texel (0, 0) alone (module docs).
-fn cubic_as_nearest() -> Vec<(usize, f32)> {
-    (0..SIDE)
-        .flat_map(|y| (0..SIDE).map(move |x| (x, y)))
-        .enumerate()
-        .filter(|&(_, (x, y))| (x, y) != (0, 0))
-        .map(|(lane, (x, y))| (lane, level_texel(0, x, y)))
-        .collect()
-}
-
-/// The coordinates the `cubic` family samples at: a quarter of a texel past each texel's lower
-/// corner, so the footprint is never centred on a texel.
-///
-/// A cubic filter weights sixteen texels, and at a texel centre a symmetric kernel can collapse to
-/// the texel itself; a quarter off-centre is where the sixteen weights differ and the filter's own
-/// shape shows.
-fn quarters() -> Vec<[f32; 2]> {
-    (0..SIDE)
-        .flat_map(|y| (0..SIDE).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            [
-                (x as f32 + 0.25) / SIDE as f32,
-                (y as f32 + 0.25) / SIDE as f32,
             ]
         })
         .collect()
@@ -524,20 +450,6 @@ fn coords_compare() -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The reduction family
-
-/// The coordinate the reduction family samples at: the common corner of texels `(0, 0)`, `(1, 0)`,
-/// `(0, 1)` and `(1, 1)` of level 0, repeated for each lane of the group.
-///
-/// A linear filter there weights those four texels a quarter each, which is a footprint a minimum
-/// or a maximum reduction would reduce to one of them rather than to their mean. Four lanes, all
-/// at the same coordinate, so a group's worth of threads answers the one question four times and a
-/// lane that answered differently from its neighbours would show.
-fn corners() -> Vec<[f32; 2]> {
-    vec![[1.0 / SIDE as f32, 1.0 / SIDE as f32]; GROUP as usize]
-}
-
-// ---------------------------------------------------------------------------------------------
 // The layouts
 
 /// The layout a slot family's output buffer is read under: one row a lane, whose elements are both
@@ -577,15 +489,9 @@ enum Family {
     RAddress,
     /// One `MTLCompareFunction`, every lane of [`compare_lanes`].
     Compare(CompareFunction),
-    /// Three rows, one an `MTLSamplerReductionMode`.
-    Reduction,
     /// Six rows: each `MTLSamplerBorderColor` on each of the two address modes that read a
     /// border.
     Border,
-    /// [`BIASES`] rows, one a `lodBias` and the `lodMinClamp` beside it.
-    Bias,
-    /// One row: a `Cubic` min and mag filter, `MTLSamplerMinMagFilter`'s undeclared raw value 2.
-    Cubic,
 }
 
 /// Every `MTLSamplerAddressMode`, which the `r-address` family's rows are.
@@ -619,29 +525,13 @@ const BORDER_MODES: [(&str, SamplerAddressMode); 2] = [
     ("border", SamplerAddressMode::ClampToBorderColor),
 ];
 
-/// Every `MTLSamplerReductionMode`, which the `reduction` family's rows are.
-const REDUCTIONS: [(&str, SamplerReductionMode); 3] = [
-    ("weighted-average", SamplerReductionMode::WeightedAverage),
-    ("minimum", SamplerReductionMode::Minimum),
-    ("maximum", SamplerReductionMode::Maximum),
-];
-
-/// The `lod-bias` rows: a name, the sampler's `lodBias` and its `lodMinClamp`.
-const BIASES: [(&str, f32, f32); 5] = [
-    ("none", 0.0, 0.0),
-    ("half", 0.5, 0.0),
-    ("one", 1.0, 0.0),
-    ("two", 2.0, 0.0),
-    ("minus-one-from-level-one", -1.0, 1.0),
-];
-
 /// One case of the family.
 pub struct SamplerFiltering {
     name: &'static str,
     family: Family,
 }
 
-/// Every case: three mip filters, the `r` axis, eight comparisons and the reductions.
+/// Every case: three mip filters, the `r` axis, the borders and eight comparisons.
 pub fn all() -> Vec<SamplerFiltering> {
     let mut cases = vec![
         SamplerFiltering {
@@ -661,20 +551,8 @@ pub fn all() -> Vec<SamplerFiltering> {
             family: Family::RAddress,
         },
         SamplerFiltering {
-            name: "sampler-reduction-modes",
-            family: Family::Reduction,
-        },
-        SamplerFiltering {
             name: "sampler-border-colours",
             family: Family::Border,
-        },
-        SamplerFiltering {
-            name: "sampler-lod-bias",
-            family: Family::Bias,
-        },
-        SamplerFiltering {
-            name: "sampler-cubic-filter",
-            family: Family::Cubic,
         },
     ];
     for (name, function) in COMPARE_FUNCTIONS {
@@ -705,7 +583,7 @@ impl SamplerFiltering {
     /// The fixture and entry point the case runs.
     fn fixture(&self) -> Fixture {
         match self.family {
-            Family::Mip(_) | Family::Bias | Family::Reduction | Family::Cubic => Fixture {
+            Family::Mip(_) => Fixture {
                 name: SLOTS,
                 entry: SLOT_2D,
             },
@@ -742,14 +620,6 @@ impl SamplerFiltering {
             Family::Compare(function) => {
                 vec![("compare".to_owned(), SamplerSpec::new().comparing(function))]
             }
-            Family::Reduction => REDUCTIONS
-                .iter()
-                .map(|&(name, reduction)| {
-                    let mut spec = SamplerSpec::filtered(SamplerMinMagFilter::Linear);
-                    spec.reduction_mode = reduction;
-                    (name.to_owned(), spec)
-                })
-                .collect(),
             Family::Border => BORDER_MODES
                 .iter()
                 .flat_map(|&(mode_name, mode)| {
@@ -762,31 +632,15 @@ impl SamplerFiltering {
                     })
                 })
                 .collect(),
-            Family::Bias => BIASES
-                .iter()
-                .map(|&(name, bias, clamp)| {
-                    let mut spec = SamplerSpec::new()
-                        .mipped(SamplerMipFilter::Linear)
-                        .clamped_from(clamp);
-                    spec.lod_bias = bias;
-                    (name.to_owned(), spec)
-                })
-                .collect(),
-            Family::Cubic => vec![(
-                "cubic".to_owned(),
-                SamplerSpec::filtered(SamplerMinMagFilter::Cubic),
-            )],
         }
     }
 
     /// The lanes the case dispatches, and the bytes its coordinate buffer holds.
     fn lanes(&self) -> (u32, Vec<u8>) {
         match self.family {
-            Family::Mip(_) | Family::Bias => (SIDE * SIDE, coords_2d(&centres())),
-            Family::Cubic => (SIDE * SIDE, coords_2d(&quarters())),
+            Family::Mip(_) => (SIDE * SIDE, coords_2d(&centres())),
             Family::RAddress | Family::Border => (rs().len() as u32, coords_3d()),
             Family::Compare(_) => (compare_lanes().len() as u32, coords_compare()),
-            Family::Reduction => (GROUP, coords_2d(&corners())),
         }
     }
 
@@ -812,18 +666,13 @@ impl SamplerFiltering {
     /// The texels the case's texture holds, as the input fingerprint names them.
     fn texture_inputs(&self) -> Vec<Input> {
         match self.family {
-            Family::Mip(_) | Family::Bias | Family::Reduction => chain_bytes()
+            Family::Mip(_) => chain_bytes()
                 .iter()
                 .enumerate()
                 .map(|(level, bytes)| Input::bytes(format!("texture:level-{level}"), bytes))
                 .collect(),
             Family::RAddress => vec![Input::bytes("texture:3d", &bytes_3d())],
             Family::Border => vec![Input::bytes("texture:3d-rgba", &bytes_3d_rgba())],
-            Family::Cubic => chain_bytes()
-                .iter()
-                .enumerate()
-                .map(|(level, bytes)| Input::bytes(format!("texture:level-{level}"), bytes))
-                .collect(),
             Family::Compare(_) => vec![Input::bytes("texture:depth", &depth_bytes())],
         }
     }
@@ -831,7 +680,7 @@ impl SamplerFiltering {
     /// The texture the case makes, on `side`.
     fn texture(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<Handle, Abort> {
         match self.family {
-            Family::Mip(_) | Family::Bias | Family::Reduction | Family::Cubic => {
+            Family::Mip(_) => {
                 let chain = chain_bytes();
                 let uploads = chain_uploads(&chain);
                 made(sites, "texture", side.texture(&mipped_2d(&uploads)))
@@ -894,27 +743,13 @@ impl Case for SamplerFiltering {
         // Every family samples through the runtime sampler at `[[sampler(0)]]`, which the
         // runtime's pipelines note as scaled (`crate::replay::pixel_sampler_scaling_notice` holds
         // why). Measured through the rt side on lavapipe, the Radeon 780M and the RX 550: it fired
-        // for every row the side does not refuse (the mip, third-address-mode, reduction and
+        // for every row the side does not refuse (the mip, third-address-mode and
         // border rows).
         let mut named = vec![crate::replay::pixel_sampler_scaling_notice()];
         // The border family's opaque-black rows read that border, which the runtime's sampler
         // states note on every device (`crate::replay::swizzled_border_notice`).
         if matches!(self.family, Family::Border) {
             named.push(crate::replay::swizzled_border_notice());
-        }
-        // A `Cubic` filter reads as nearest (module docs): each lane's runtime red may hold the
-        // lane's own texel, the x86 Macs' answer, where it differs from the M3 Max's.
-        if matches!(self.family, Family::Cubic) {
-            for (lane, value) in cubic_as_nearest() {
-                named.push(Allowance::new(
-                    format!("case/cubic/sampled/{}", lane * SLOT_LANE as usize + 16),
-                    Loosening::AnyOf(vec![Value::Float {
-                        bits: u64::from(value.to_bits()),
-                        width: FloatWidth::Single,
-                    }]),
-                    Justification::accepted(CUBIC_AS_NEAREST),
-                ));
-            }
         }
         // A `compare` row's comparing stage records that its texels hold no value outside
         // [0, 1] (`restricted-depth-range`). Every texel of the family lies in [0, 1], so it moves
@@ -1237,60 +1072,6 @@ mod tests {
         println!("clamp-to-zero reads the same as clamp-to-border-color at {alike:?}");
     }
 
-    /// **The `reductionMode` rows are one answer, and that is the measurement.**
-    ///
-    /// `supportsSamplerReductionMode` is false on this oracle, so Metal reduces a linear
-    /// footprint by the weighted average whatever the mode. The three rows are therefore a mirror
-    /// of each other by Metal's own behaviour, and this asserts it rather than leaving a reader to
-    /// read three rows as three compared answers. An implementation that applied a minimum here
-    /// would diverge from the recording, which is what the rows are for.
-    /// The M3 Max's recording of a `Cubic` filter reads the linear control's red at every lane,
-    /// and its own texel, the x86 Macs' nearest answer, exactly at the lanes the allowances leave
-    /// out: the allowances admit the nearest answer wherever the recording differs from it.
-    #[test]
-    fn the_cubic_allowances_are_the_lanes_nearest_moves() {
-        let outcomes = recorded("sampler-cubic-filter", "cubic").expect("Metal's recording");
-        let allowed: Vec<usize> = cubic_as_nearest().iter().map(|&(lane, _)| lane).collect();
-        for bytes in outcomes {
-            for lane in 0..(SIDE * SIDE) as usize {
-                let (x, y) = (lane as u32 % SIDE, lane as u32 / SIDE);
-                let red = runtime_sample(&bytes, lane)[0];
-                assert_eq!(red, control_sample(&bytes, lane)[0], "lane {lane}");
-                let nearest = level_texel(0, x, y);
-                assert_eq!(red != nearest, allowed.contains(&lane), "lane {lane}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_three_reductions_are_one_answer() {
-        let case = all()
-            .into_iter()
-            .find(|case| matches!(case.family, Family::Reduction))
-            .expect("the reduction case");
-        let mut answers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        for (row, _) in case.rows() {
-            let outcomes = recorded(case.name(), &row).expect("Metal's recording");
-            answers.insert(row, outcomes[0].clone());
-        }
-        let average = answers
-            .get("weighted-average")
-            .expect("the weighted-average row");
-        let mean = (0..4).map(|at| level_texel(0, at % 2, at / 2)).sum::<f32>() / 4.0;
-        for (row, bytes) in &answers {
-            assert_eq!(
-                bytes, average,
-                "{row} read a different footprint from the weighted average, which this oracle \
-                 says it cannot: supportsSamplerReductionMode is false here"
-            );
-            let read = runtime_sample(bytes, 0)[0];
-            assert_eq!(
-                read, mean,
-                "{row}: the linear footprint read {read}, not the four texels' mean {mean}"
-            );
-        }
-    }
-
     /// Every case names a distinct row set, and every row of a case a distinct sampler state.
     ///
     /// A sweep whose two rows make the same state is a sweep that compares one answer twice, and
@@ -1329,7 +1110,7 @@ mod tests {
             );
             let per_lane = match case.family {
                 Family::Compare(_) | Family::RAddress | Family::Border => 16,
-                Family::Mip(_) | Family::Bias | Family::Reduction | Family::Cubic => 8,
+                Family::Mip(_) => 8,
             };
             assert_eq!(
                 coords.len(),
@@ -1455,31 +1236,6 @@ mod tests {
             .map(|(_, function)| function.as_raw())
             .collect();
         assert_eq!(functions.len(), 8);
-    }
-
-    /// The reduction family's footprint really is four texels with four different numbers in it.
-    ///
-    /// A reduction over a footprint of one texel reduces to that texel whatever the mode, so the
-    /// coordinate has to be the common corner of four and the filter has to be linear; otherwise
-    /// the three rows could not differ even on a device that applied the mode.
-    #[test]
-    fn the_reduction_footprint_is_four_different_texels() {
-        let at = corners()[0];
-        assert_eq!(at, [1.0 / SIDE as f32, 1.0 / SIDE as f32]);
-        let four: BTreeSet<u32> = [(0, 0), (1, 0), (0, 1), (1, 1)]
-            .iter()
-            .map(|&(x, y)| level_texel(0, x, y).to_bits())
-            .collect();
-        assert_eq!(four.len(), 4, "the footprint's texels are not all distinct");
-        for case in all() {
-            if !matches!(case.family, Family::Reduction) {
-                continue;
-            }
-            for (_, spec) in case.rows() {
-                assert_eq!(spec.min_filter, SamplerMinMagFilter::Linear);
-                assert_eq!(spec.mag_filter, SamplerMinMagFilter::Linear);
-            }
-        }
     }
 
     /// The `r-address` family's border colour is opaque white, which is what tells `ClampToZero`

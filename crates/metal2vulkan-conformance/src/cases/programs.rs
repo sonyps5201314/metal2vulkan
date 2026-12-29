@@ -194,6 +194,19 @@ const NOTICES: &[(Degradation, &[&str])] = &[
         ],
     ),
     (
+        Degradation::DeviceReconvergence,
+        &[
+            "a3-multi-level-break-tail",
+            "a3-quad-votes-divergent",
+            "dsm-whole-by-buffer",
+            "dsm-whole-by-simdgroup",
+            "dsm2-zero-sign",
+            "dsx-lane-reads",
+            "gsm2-quad-ops",
+            "gsm2-simd-products",
+        ],
+    ),
+    (
         Degradation::F16FmaDoubleRounding,
         &[
             "dsm-uniform",
@@ -218,20 +231,6 @@ const NOTICES: &[(Degradation, &[&str])] = &[
             "mip-level-sampling",
             "msf-runtime-samplers",
             "smp-runtime-array",
-        ],
-    ),
-    (
-        Degradation::QuadsSplitByClipping,
-        &[
-            "cfb-tile-norm",
-            "k10ts-alias-probe",
-            "k10ts-tile-grid",
-            "k10ts-tile-order",
-            "kernel-aliased-imageblock-planes",
-            "kernel-imageblock-extent",
-            "kernel-implicit-imageblock-half2",
-            "kernel-implicit-imageblock-half4",
-            "kernel-implicit-imageblock-three-widths",
         ],
     ),
     (

@@ -585,18 +585,13 @@ fn a_refusal_at_a_step_of_a_program_is_refused_and_the_ledger_holds_it() {
     assert!(printed.contains("now matches"), "{printed}");
     assert!(printed.contains("drop the row"), "{printed}");
 
-    // A venue that lacks a feature the case needs ran nothing of it: the row no longer holds, and
-    // the report says why apart from a row that now matches.
+    // A venue that lacks a feature the case needs ran nothing of it, so it says nothing of the row,
+    // which names a driver whose other cards have the feature (the RX 550 beside the 7900 XTX).
     let mut lacking = passed.clone();
     lacking.verdict = Verdict::LacksFeature {
         needs: "a feature the venue lacks".to_owned(),
     };
-    let found = against(std::slice::from_ref(&lacking), &listed);
-    let [lacks @ Expectation::NoLongerHeld { now, .. }] = found.as_slice() else {
-        panic!("{found:?}");
-    };
-    assert_eq!(*now, Now::LacksFeature);
-    assert_eq!(lacks.class(), "now lacks the feature");
+    assert_eq!(against(std::slice::from_ref(&lacking), &listed), Vec::new());
 
     // And the row's identity is the step as well as the site: the same program refusing at
     // another step is another gap, so the listed row no longer holds and the new one is unlisted.
@@ -1337,6 +1332,9 @@ fn a_declared_notice_does_not_excuse_an_undeclared_one() {
         vec![undeclared[0].code(), undeclared[1].code()],
         "{found:?}"
     );
+    // A run beside no recording says the same of its notices.
+    let alone = crate::compare::undeclared_notices(&replayed.ours, &case.allowances());
+    assert_eq!(alone, named);
     // The row says where it was announced and which notice it was, so a reader needs nothing else.
     let printed = replayed.verdict.to_string();
     assert!(printed.contains("case/notices"), "{printed}");
@@ -2257,6 +2255,94 @@ impl Case for StoppedCase {
     }
 }
 
+/// A case that ends by an [`Abort`] of its own and records no site for the failure still reads as
+/// refused, at a site that names where it stopped. It read as announced: a run that stopped is
+/// told no difference for the sites it never reached, and nothing else of it said why it stopped.
+/// Three cases passed so on a runtime that refused every one of their draws.
+#[test]
+fn a_run_that_stops_at_no_site_is_refused_all_the_same() {
+    /// The case that stops, with the site of its abort left out, or holding other words.
+    struct Bare(StoppedCase, Option<Value>);
+    impl Case for Bare {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn metal_source(&self) -> MetalSource {
+            self.0.metal_source()
+        }
+        fn inputs(&self) -> Result<Vec<Input>, String> {
+            self.0.inputs()
+        }
+        fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
+            let mut all = Sites::new();
+            let stopped = self.0.run(side, &mut all);
+            let told = all.finish().root.children.into_iter();
+            for node in told.filter(|node| stopped.is_ok() || node.name != STOPS) {
+                sites.push(node);
+            }
+            if let (Err(_), Some(words)) = (&stopped, &self.1) {
+                sites.value(STOPS, words.clone());
+            }
+            stopped
+        }
+    }
+    let case = Bare(StoppedCase::new("stopped-at-no-site", true), None);
+    let recording = recording_of(&case, case.0.metal(), 3);
+
+    let mut refusing = StubSide::new(Vec::new()).refusing(
+        "pipeline",
+        Failure::named("Error::Invalid", "the runtime refuses this pipeline"),
+    );
+    let refused = replay_against(&case, &mut refusing, &recording).unwrap();
+    let Verdict::Refused { at, .. } = &refused.verdict else {
+        panic!("{}", refused.verdict);
+    };
+    let [printed] = at.as_slice() else {
+        panic!("one site, where the run stopped: {at:?}");
+    };
+    assert!(printed.starts_with("case/stopped/stops: "), "{printed}");
+    assert!(printed.contains("Error::Invalid"), "{printed}");
+
+    // A case that says it at the site in words of its own is refused there alone.
+    let words = Value::err(Value::unit_variant("NotMade"));
+    let mut refusing = StubSide::new(Vec::new()).refusing(
+        "pipeline",
+        Failure::named("Error::Invalid", "the runtime refuses this pipeline"),
+    );
+    let said = Bare(
+        StoppedCase::new("stopped-in-its-own-words", true),
+        Some(words),
+    );
+    let refused = replay_against(
+        &said,
+        &mut refusing,
+        &recording_of(&said, said.0.metal(), 3),
+    );
+    let Verdict::Refused { at, .. } = refused.unwrap().verdict else {
+        panic!("refused in the case's own words");
+    };
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0].starts_with("case/stops: "), "{at:?}");
+
+    // The venue's own gap stays its own outcome, and is no longer read as announced.
+    let mut lacking = Failure::named("Error::Unsupported", "no pipeline of that shape");
+    lacking.lacks = Some("the device enables no such capability".to_owned());
+    let mut lacks = StubSide::new(Vec::new()).refusing("pipeline", lacking);
+    let replayed = replay_against(&case, &mut lacks, &recording).unwrap();
+    assert_eq!(
+        replayed.verdict.word(),
+        "lacks-feature",
+        "{}",
+        replayed.verdict
+    );
+
+    // A run that answers everything holds no such site.
+    let mut whole = StubSide::new(Vec::new());
+    let replayed = replay_against(&case, &mut whole, &recording).unwrap();
+    assert!(replayed.verdict.is_compliant(), "{}", replayed.verdict);
+    assert!(!(replayed.ours.root.children.iter()).any(|node| node.name.starts_with("stopped/")));
+}
+
 /// A refusal of **ours** at a site the run carried on past outranks the venue's own gap at the
 /// site that stopped it, and the ledger can name it.
 ///
@@ -2332,7 +2418,7 @@ fn a_refusal_before_the_venues_own_gap_outranks_it() {
         assert_eq!(site, "case/swept");
         assert!(answer.contains("Error::Invalid"), "{answer}");
 
-        // The ledger can name it, in both directions, which is what being `Refused` buys.
+        // The ledger can name it, which is what being `Refused` buys.
         let rows = vec![replayed];
         let found = against(&rows, &[]);
         let [Expectation::Unlisted { expects, .. }] = found.as_slice() else {
@@ -2349,11 +2435,12 @@ fn a_refusal_before_the_venues_own_gap_outranks_it() {
                 .to_owned(),
         }];
         assert_eq!(against(&rows, &listed), Vec::new());
-        let found = against(std::slice::from_ref(&only_lacking), &listed);
-        let [gone @ Expectation::NoLongerHeld { .. }] = found.as_slice() else {
-            panic!("{found:?}");
-        };
-        assert!(gone.to_string().contains("drop the row"), "{gone}");
+        // A run that stopped at the venue's own gap compared too little to call the row fixed: a
+        // venue with the feature does.
+        assert_eq!(
+            against(std::slice::from_ref(&only_lacking), &listed),
+            Vec::new()
+        );
     }
 }
 
@@ -3189,6 +3276,22 @@ fn the_parts_of_a_selection_hold_each_case_once() {
     for wrong in ["0/4", "5/4", "4", "", "/", "1/0", "a/b", "-1/2"] {
         assert!(part_named(wrong).is_err(), "{wrong}");
     }
+}
+
+/// A run of a part that stopped goes on with that part's own cases.
+#[test]
+fn a_selection_goes_on_from_one_of_its_cases() {
+    use crate::run::{from_on, part_of};
+    let part = || part_of(crate::cases::all(), (2, 3));
+    let names = |cases: &[Box<dyn Case>]| -> Vec<String> {
+        cases.iter().map(|case| case.name().to_owned()).collect()
+    };
+    let whole = names(&part());
+    let rest = from_on(part(), &whole[4]).expect("a case of the part");
+    assert_eq!(names(&rest), whole[4..]);
+    let other = crate::cases::all()[0].name().to_owned();
+    let why = from_on(part(), &other).err().expect("a case of part 1");
+    assert!(why.contains("no case of the selection"), "{why}");
 }
 
 #[test]
@@ -4033,8 +4136,13 @@ const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
 /// The cases that an RX 550 answers otherwise than Metal and both cards of [`RDNA3`] answer as
 /// Metal: jobs 137842 (RX 7900 XTX) and 137867 (Radeon 780M), for the authored programs
 /// (`program-*`) 144445 and 144395, and for the cases of `RGB9E5Float` targets, which an RX 550 does
-/// not offer, 146728 and 146727.
-const RX_550_ALONE: [&str; 28] = [
+/// not offer, 146728 and 146727, for the buffer of mesh draw commands, for which it has no mesh
+/// shaders, 160142 and 159858, for the pyramid of depths beside a stencil, whose small levels the
+/// RX 550's driver reads from the wrong place, 192164 and 192538, for the attachments drawn by lot,
+/// which sample such a level, 196680 and 196675, and for the words read behind texels of the same
+/// bytes, which it reads in the wrong order, 196235 and 196092.
+const RX_550_ALONE: [&str; 32] = [
+    "attachments-drawn-by-lot",
     "border-swizzles-a8unorm",
     "border-swizzles-bgra8unorm",
     "border-swizzles-r16float",
@@ -4043,12 +4151,14 @@ const RX_550_ALONE: [&str; 28] = [
     "border-swizzles-rg8unorm",
     "border-swizzles-rgba16float",
     "border-swizzles-rgba8unorm",
+    "depth-pyramid-levels-beside-a-stencil",
     "edge-functions-half",
     "failed-stencil-tests-beside-a-fetch-of-rgb9e5",
     "half-texel-nans-rgb9e5f",
     "half-write-nans-r16f",
     "half-write-nans-rg16f",
     "half-write-nans-rgba16f",
+    "indirect-command-buffer-descriptor-properties",
     "mipmaps-of-a-drawn-line",
     "option-pairs-render-rgb9e5",
     "pixel-samplers-rgba16f-nearest-border",
@@ -4063,6 +4173,7 @@ const RX_550_ALONE: [&str; 28] = [
     "program-tns-mm-float",
     "program-tns-mm-v2",
     "shader-packed-words",
+    "words-read-behind-their-texels",
 ];
 
 /// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not,
@@ -4070,14 +4181,15 @@ const RX_550_ALONE: [&str; 28] = [
 /// slot, where the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and
 /// 121619. So it does the `half` unpacked from an 8-bit code, jobs 123648 and 123903, and from a
 /// ten-bit one, which the RTX 2080 (NVIDIA 620.85.02) does not: job 136608. It alone loses stencil
-/// beside a depth level that was written: jobs 130078, 130220 and 130439. Two cases of the option
-/// pairs show that fault again (148100), and the RTX 2080 answers them as Metal (148099); the RTX
-/// 3090 stands beside it by the first three jobs and has not run the two. In six more cases it
+/// beside a depth level that was written: jobs 130078, 130220 and 130439. A case of a stencil of its
+/// own in each level shows that fault again (191684) and the RTX 2080 answers it as Metal (191405),
+/// and so do two cases of the option pairs (148100 and 148099) and attachments drawn by lot (194781
+/// and 194026); the RTX 3090 stands beside it by the first three jobs and has not run these four. In six more cases it
 /// keeps the rounding of a conversion to `half` and back, sums a dot product as Metal does, and
 /// packs Metal's sRGB code, where the RTX 2080 does not: jobs 132191 and 131757. The Radeon 780M
 /// has unified memory as Metal's GPU has, and the RX 7900 XTX has not; and it takes a heap's depth
 /// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728.
-const AS_METAL: [(&str, &str); 19] = [
+const AS_METAL: [(&str, &str); 23] = [
     ("texture-routes-slots", "RTX 5080"),
     ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
     ("program-hlf-half-buffer", "RTX 5080"),
@@ -4089,6 +4201,10 @@ const AS_METAL: [(&str, &str); 19] = [
     ("ten-bit-codes-unpacked", "RTX 5080"),
     (STENCIL_BESIDE_DEPTH, "RTX 3090"),
     (STENCIL_BESIDE_DEPTH, "RTX 2080"),
+    (STENCIL_OF_EACH, "RTX 3090"),
+    (STENCIL_OF_EACH, "RTX 2080"),
+    (STENCIL_BY_LOT, "RTX 3090"),
+    (STENCIL_BY_LOT, "RTX 2080"),
     ("option-pairs-transfer-into", "RTX 3090"),
     ("option-pairs-transfer-into", "RTX 2080"),
     ("option-pairs-transfer-out", "RTX 3090"),
@@ -4099,6 +4215,8 @@ const AS_METAL: [(&str, &str); 19] = [
     ("option-pairs-transfer-across", "780M"),
 ];
 const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
+const STENCIL_OF_EACH: &str = "stencil-written-in-each-level-or-slice-then-tested";
+const STENCIL_BY_LOT: &str = "attachments-with-depths-apart";
 
 /// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
 /// cards it leaves out but for [`AS_METAL`]'s.
@@ -4426,7 +4544,8 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
     // disagreed with a parser's. This makes that near-miss impossible without a device. A refused
     // row's site is where our side's run stopped, a step of the case's program that Metal's
     // transcript need not hold (`case/write-program/renderCommandEncoder`, a label setter's
-    // `set-label-0`), so it is held by the replay alone.
+    // `set-label-0`), so it is held by the replay alone. So is a site our run alone prints, which
+    // the row then says: what a probe tells of a wrong answer, and Metal's recording must not hold.
     let mut recordings = std::collections::BTreeMap::new();
     for known in ledger
         .iter()
@@ -4443,11 +4562,14 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
                 .iter()
                 .any(|outcome| site_exists(&outcome.transcript.root, "case", &known.site))
         });
-        assert!(
+        assert_eq!(
             held,
-            "{}: no site {} in the committed recording. A row's site is the one the report \
-             prints, and a site the case never produces can never be held in either direction",
-            known.case, known.site
+            known.answer != "only ours observed this site",
+            "{}: the committed recording and the row disagree on the site {}. A row's site is the \
+             one the report prints, and a site the case never produces can never be held in either \
+             direction",
+            known.case,
+            known.site
         );
     }
 }
@@ -4713,6 +4835,21 @@ fn a_row_of_the_loops_answer_covers_the_device_with_the_loop_alone() {
     assert!(device.covers_venue(&venue(true)) && device.covers_venue(&venue(false)));
 }
 
+/// A host is asked for the handles it has: no refusal on macOS or Linux names an NT handle, and none
+/// on Windows an fd.
+#[test]
+fn a_surface_is_asked_for_under_the_handles_its_host_has() {
+    use crate::case::SurfaceRoute;
+    use crate::rt_side::surface_handles;
+    use metal2vulkan_runtime::ExportHandle;
+    for route in [SurfaceRoute::VaApi, SurfaceRoute::Nvidia] {
+        assert_eq!(surface_handles(route, true), [ExportHandle::OpaqueWin32]);
+        let unix = surface_handles(route, false);
+        assert!(!unix.contains(&ExportHandle::OpaqueWin32), "{unix:?}");
+        assert_eq!(unix.last(), Some(&ExportHandle::OpaqueFd));
+    }
+}
+
 /// A runtime venue names each form the device lacks as a phrase of its own
 /// (`rt_side::runtime_form`): the attachment feedback loop, and, on a device whose surfaces are
 /// dma-bufs (`rt_side::dma_buf_surfaces`), `VK_EXT_image_drm_format_modifier` (the copy form of a
@@ -4810,19 +4947,36 @@ fn a_venue_names_each_form_its_device_lacks() {
         covered(&row("metal2vulkan-runtime on llvmpipe")),
         [true, false, false, false]
     );
-    // The layouts stand behind the driver: a row of the driver's covers both, one of the absence
-    // the device without them alone.
-    let layouts = |unified| {
+    // The layouts and the halves stand behind the driver: a row of the driver's covers each, one of
+    // an absence the devices without it alone.
+    let behind = |unified, halves| {
         let mut venue = venue(true, true);
         (venue.driver).push_str(crate::rt_side::layouts_form(unified));
+        (venue.driver).push_str(crate::rt_side::halves_form(halves));
         venue
     };
     for (named, covers) in [
-        ("without unified image layouts", [false, true]),
-        ("metal2vulkan-runtime on llvmpipe", [true, true]),
+        ("without unified image layouts", [false, true, false, true]),
+        ("without 16-bit floats", [false, false, true, true]),
+        ("metal2vulkan-runtime on llvmpipe", [true; 4]),
+        // Several patterns cover the venues that match each; one behind `!`, those that do not.
+        (
+            "llvmpipe & without 16-bit floats",
+            [false, false, true, true],
+        ),
+        ("NVIDIA & without 16-bit floats", [false; 4]),
+        (
+            "llvmpipe & !without 16-bit floats",
+            [true, true, false, false],
+        ),
+        (
+            "!without 16-bit floats & without unified image layouts",
+            [false, true, false, false],
+        ),
     ] {
         let row = row(named);
-        let got = [true, false].map(|unified| row.covers_venue(&layouts(unified)));
+        let got = [(true, true), (false, true), (true, false), (false, false)]
+            .map(|(unified, halves)| row.covers_venue(&behind(unified, halves)));
         assert_eq!(got, covers, "{named}");
     }
 }
@@ -5227,6 +5381,119 @@ fn a_ledger_row_of_two_answers_covers_either_and_no_third() {
     );
 }
 
+/// A driver that reads a site from bytes nothing wrote answers it otherwise in every run. Its row
+/// covers whatever stands there beside Metal's value, and no other value of Metal's; it dies the day
+/// the driver reads the right bytes; and only a driver's fault on a named device is written so.
+#[test]
+fn a_row_of_bytes_nothing_wrote_covers_any_of_them_and_dies_with_the_fault() {
+    use crate::known_gaps::{against, parse, Expectation, Now, BYTES_NOTHING_WROTE};
+    let case = LedgerCase::new("ledger-unwritten-bytes");
+    let recording = recording_of(&case, case.metal(7), 3);
+    let answering = |ours: u32| {
+        let mut side = StubSide::new(words(&[ours]));
+        let mut row = replay_against(&case, &mut side, &recording).unwrap();
+        row.venue = venue_named("a card");
+        row
+    };
+    let zero = answering(0);
+    let found = against(std::slice::from_ref(&zero), &[]);
+    let [Expectation::Unlisted { site, answer, .. }] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    let (metals, _) = answer.rsplit_once("ours ").unwrap();
+    let rows = |venue: &str, expects: &str, answer: &str, gap: &str| {
+        let name = case.name();
+        parse(&format!(
+            "{name}\t{venue}\t{expects}\t{site}\t{answer}\t{gap}\n"
+        ))
+    };
+    let unwritten = format!("{metals}{BYTES_NOTHING_WROTE}");
+    let gap = "The driver's fault: it reads this level from other bytes than were written";
+    let row = rows("a card", "divergent", &unwritten, gap).unwrap();
+    for ours in [0, 9, u32::MAX] {
+        assert_eq!(against(&[answering(ours)], &row), Vec::new(), "{ours}");
+    }
+    // Nor may `repeat` hold one run's bytes against another's there, as it does at any other row's site.
+    assert!(row[0].answer_may_change());
+    let named = rows("a card", "divergent", answer, gap).unwrap();
+    assert!(!named[0].answer_may_change());
+
+    // The right bytes: the row must go.
+    let found = against(&[answering(7)], &row);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [Expectation::NoLongerHeld {
+                now: Now::Matches,
+                ..
+            }]
+        ),
+        "{found:?}"
+    );
+    // Another value of Metal's is another gap, and the row is not the run's.
+    let other = unwritten.replacen("Metal 7", "Metal 8", 1);
+    assert_ne!(other, unwritten);
+    let row = rows("a card", "divergent", &other, gap).unwrap();
+    assert_eq!(against(std::slice::from_ref(&zero), &row).len(), 2);
+
+    let twice = format!("{unwritten} | {unwritten}");
+    for (venue, expects, answer, gap) in [
+        ("*", "divergent", unwritten.as_str(), gap),
+        ("a card", "refused", unwritten.as_str(), gap),
+        ("a card", "divergent", BYTES_NOTHING_WROTE, gap),
+        ("a card", "divergent", unwritten.as_str(), "a gap of ours"),
+        ("a card", "divergent", twice.as_str(), gap),
+    ] {
+        let why = rows(venue, expects, answer, gap).unwrap_err();
+        assert!(why.contains("stands for our value"), "{why}");
+    }
+}
+
+/// The refusal of a stage past the stage bound names a weight every translator change may move: its row
+/// holds it at each weight, and holds no other refusal; a row that names a weight holds none.
+#[test]
+fn a_row_of_a_stage_past_the_bound_holds_it_at_every_weight() {
+    use crate::known_gaps::{against, parse, Expectation};
+    let case = LedgerCase::new("ledger-stage-weight");
+    let recording = recording_of(&case, case.metal(7), 3);
+    let refused = |why: &str| {
+        let mut side = StubSide::new(words(&[7]))
+            .refusing("texture", Failure::named("Error::Unsupported", why));
+        replay_against(&case, &mut side, &recording).unwrap()
+    };
+    let heavy =
+        |weight: &str| format!("a stage of entry weight {weight} past the stage bound is not made");
+    let first = refused(&heavy("262149"));
+    let found = against(std::slice::from_ref(&first), &[]);
+    let [Expectation::Unlisted { site, answer, .. }] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert!(answer.contains(&heavy("N")), "{answer}");
+    let rows = |answer: &str| {
+        let name = case.name();
+        parse(&format!(
+            "{name}\t*\trefused\t{site}\t{answer}\ta gap of ours\n"
+        ))
+        .unwrap()
+    };
+    let row = rows(answer);
+    for weight in ["262149", "262142", "7"] {
+        assert_eq!(
+            against(&[refused(&heavy(weight))], &row),
+            Vec::new(),
+            "{weight}"
+        );
+    }
+    for other in [
+        "a stage of entry weight past the stage bound is not made",
+        "no helper is set",
+    ] {
+        assert_eq!(against(&[refused(other)], &row).len(), 2, "{other}");
+    }
+    let named = rows(&answer.replace(&heavy("N"), &heavy("262149")));
+    assert_eq!(against(&[first], &named).len(), 2);
+}
+
 /// A divergence never launders a refusal of the same case: the verdict carries both, and the
 /// ledger holds a refusal row against a case that also diverges.
 ///
@@ -5458,7 +5725,10 @@ fn an_allowance_no_site_needed_is_counted_and_named_rather_than_silently_kept() 
         rendered.contains(Degradation::DeviceArithmetic.code()),
         "{rendered}"
     );
-    assert!(rendered.contains("words                "), "{rendered}");
+    assert!(
+        rendered.contains(": 0 of 1 used, the first at case/"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -5495,7 +5765,14 @@ fn an_allowance_that_fires_is_not_counted_as_unfired() {
     let mut report = Report::new();
     report.add(replayed);
     assert!(report.unfired_everywhere().is_empty());
-    assert!(report.render().contains("2 named, 2 fired, 0 never fired"));
+    let rendered = report.render();
+    assert!(rendered.contains("2 named, 2 fired, 0 never fired"));
+    // How much of the bound of 8 the run used stands beside it.
+    let used = format!(
+        "Absolute(8.0) by {}: 1 of 1 used, at most 7",
+        Justification::notice(Degradation::DeviceArithmetic).describe()
+    );
+    assert!(rendered.contains(&used), "{rendered}");
 }
 
 #[test]
@@ -6518,7 +6795,7 @@ fn the_default_sampler_words_are_the_words_they_always_were() {
     assert_eq!(SamplerSpec::new().for_argument_buffer().words(), seven);
 }
 
-/// Each of the eight fields added to [`crate::case::SamplerSpec`] fingerprints apart from every
+/// Each of the seven fields added to [`crate::case::SamplerSpec`] fingerprints apart from every
 /// other and from `supportArgumentBuffers`.
 ///
 /// `supportArgumentBuffers` writes a bare `1`, so an added field writing its raw ordinal would
@@ -6528,9 +6805,7 @@ fn the_default_sampler_words_are_the_words_they_always_were() {
 #[test]
 fn the_tagged_sampler_words_tell_every_field_apart() {
     use crate::case::SamplerSpec;
-    use metal2vulkan::metal::{
-        CompareFunction, SamplerAddressMode, SamplerMipFilter, SamplerReductionMode,
-    };
+    use metal2vulkan::metal::{CompareFunction, SamplerAddressMode, SamplerMipFilter};
     use std::collections::BTreeSet;
 
     let mut specs = vec![SamplerSpec::new(), SamplerSpec::new().for_argument_buffer()];
@@ -6555,18 +6830,12 @@ fn the_tagged_sampler_words_tell_every_field_apart() {
     let mut one = SamplerSpec::new();
     one.compare_function = CompareFunction::Less;
     specs.push(one);
-    let mut one = SamplerSpec::new();
-    one.reduction_mode = SamplerReductionMode::Minimum;
-    specs.push(one);
-    let mut one = SamplerSpec::new();
-    one.lod_bias = 1.0;
-    specs.push(one);
 
     let words: BTreeSet<Vec<u8>> = specs.iter().map(SamplerSpec::words).collect();
     assert_eq!(
         words.len(),
         specs.len(),
-        "two of the eleven states fingerprint alike"
+        "two of the nine states fingerprint alike"
     );
     // A clamp fingerprints as its bits, so a signed zero and a NaN are each their own input
     // rather than values a float comparison would fold into the default or into each other.

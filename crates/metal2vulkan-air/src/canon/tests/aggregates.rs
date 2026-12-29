@@ -28,7 +28,7 @@ enum Move {
     Volatile,
     /// `load { ptr addrspace(1), i32 }` from the constant buffer, its `i32` stored to `out`.
     PointerStruct,
-    /// `load [300 x float]` from the constant buffer, element 7 stored to `out`.
+    /// `load [2100 x float]` from the constant buffer, element 7 stored to `out`.
     Wide,
     /// `store [2 x i32] [7, 7]` into a threadgroup array, loaded back whole, element 1 stored to
     /// `out`.
@@ -40,7 +40,7 @@ enum Move {
     StackVolatile,
     /// A `{ ptr addrspace(1), i32 }` stack allocation, zero-stored and loaded whole.
     StackPointer,
-    /// A `[300 x float]` stack allocation, zero-stored and loaded whole.
+    /// A `[2100 x float]` stack allocation, zero-stored and loaded whole.
     StackWide,
 }
 
@@ -62,7 +62,7 @@ fn moved(how: Move) -> Entry {
     let cst = m.ptr(AddrSpace::Constant);
     let dev = m.ptr(AddrSpace::Device);
     let with_ptr = m.struct_ty(&[dev, i32t]);
-    let wide = m.array(f32t, 300);
+    let wide = m.array(f32t, 2100);
     let sixteen = m.const_int(i64t, 16);
     let seven = m.const_int(i32t, 7);
     let two = m.const_int(i16t, 2);
@@ -375,4 +375,50 @@ fn what_is_not_split_stays_whole() {
         assert!(text.contains(whole), "{how:?}: {text}");
         assert!(!text.contains("insertvalue"), "{how:?}: {text}");
     }
+}
+
+/// `kernel k(constant i32 *in, device i32 *a, device i32 *b)` writing the word of one of two structs
+/// `{ device i32 *, i32 }`, of `a` and 1 or of `b` and 2 as `in[0]` decides, through its pointer: the
+/// choice of a struct is one of a pointer and one of a word.
+#[test]
+fn a_choice_between_structs_that_hold_a_pointer_is_one_between_each_member() {
+    let mut m = ModuleBuilder::new();
+    let (void, i1, i32t) = (m.void(), m.int(1), m.int(32));
+    let (cst, dev) = (m.ptr(AddrSpace::Constant), m.ptr(AddrSpace::Device));
+    let held = m.struct_ty(&[dev, i32t]);
+    let none = Value::Const(m.constant(held, Const::Poison));
+    let [zero, one, two] = [0, 1, 2].map(|k| m.const_int(i32t, k));
+    let fty = m.fn_ty(void, &[cst, dev, dev]);
+    let mut f = m.define("k", fty);
+    let word = load(&mut f, i32t, arg(0));
+    let which = f.push(i1, InstKind::icmp(IntPredicate::Ne, word, zero));
+    let mut of = |pointer, count| {
+        [(pointer, 0), (count, 1)]
+            .into_iter()
+            .fold(none, |agg, (val, k)| {
+                let indices = Box::new([k]);
+                f.push(held, InstKind::InsertValue { agg, val, indices })
+            })
+    };
+    let (a, b) = (of(arg(1), one), of(arg(2), two));
+    let agg = f.push(held, InstKind::select(which, a, b));
+    let [pointer, count] = [(dev, 0), (i32t, 1)].map(|(ty, k)| {
+        let indices = Box::new([k]);
+        f.push(ty, InstKind::ExtractValue { agg, indices })
+    });
+    store(&mut f, count, pointer);
+    f.ret(None);
+    let k = f.finish();
+    let module = m.finish().unwrap();
+    let params = vec![constant_buffer(0, 0), buffer(1, 1), buffer(2, 2)];
+    let abi = abi(vec![kernel(k, params)], vec![]);
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
+    let text = body_text(&e);
+    let selects: Vec<&str> = text.lines().filter(|l| l.contains("select")).collect();
+    assert_eq!(selects.len(), 2, "{text}");
+    assert!(selects.iter().all(|l| !l.contains('{')), "{text}");
+    assert!(
+        selects.iter().any(|l| l.contains("ptr addrspace(1)")),
+        "{text}"
+    );
 }
