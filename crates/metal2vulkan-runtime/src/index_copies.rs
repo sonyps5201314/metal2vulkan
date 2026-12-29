@@ -13,9 +13,8 @@
 //! command submitted before the segment, whose writes it so reads, and behind the program's own
 //! writes, which Metal has made before the commit. What it does not see is a write by an earlier
 //! command of the same segment, so a draw takes a copy only where every command before it in the
-//! segment is known to have written none of the bytes ([`Uses::unwritten`]
-//! (crate::joined::Uses::unwritten)); any other reads the buffer itself, as every draw does on a
-//! device with unified memory.
+//! segment is known to have written none of the bytes (`Uses::unwritten`); any other reads the
+//! buffer itself, as every draw does on a device with unified memory.
 //!
 //! A range one draw reads is never copied, so the bus carries no byte more than without the copies.
 //! A segment looks at [`RANGES`] ranges and copies [`BYTES`] at most; its copies lie in Private
