@@ -83,7 +83,8 @@ use metal2vulkan::metal::{
     PixelFormat, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
 };
 use metal2vulkan::pipeline::{
-    ConvertedLayout, ConvertedPlanes, LevelTexels, PrecisionNote, SampleAspect, StorageImageChoice,
+    ConvertedLayout, ConvertedPlanes, LevelTexels, PlaneStore, PrecisionNote, SampleAspect,
+    StorageImageChoice, StorageImageClass,
 };
 use metal2vulkan::vk::ComponentMapping;
 use std::ops::Range;
@@ -262,9 +263,14 @@ pub(crate) struct TextureInner {
     /// Its views' format reads as storage without a format ([`Plan`]'s `storage_reads`).
     storage_reads: bool,
     /// Its storage alias, for a texture made for shader writes whose own format the device does
-    /// not store ([`Plan`]'s `alias`): a function writes it only through a slot of a variant that
+    /// not store ([`Plan`]'s `alias`), or a 4:4:4 one held as its two planes, whose write stores
+    /// into both ([`planes_alias`]): a function writes it only through a slot of a variant that
     /// declares the alias there ([`TextureObject::alias`]).
     alias: Option<StorageAlias>,
+    /// How a function reads it as storage, where its own views' format is not read so without a
+    /// format ([`Plan`]'s `read_form`): at a slot of a variant that declares the form there
+    /// ([`TextureObject::read_form`]).
+    read_form: Option<StorageAlias>,
     /// The usage its views take where their format is not the image's, or the image is extended
     /// for its views' storage ([`Plan`]'s `extended`) (`VkImageViewUsageCreateInfo`): the image's
     /// that the format's features hold. `None` where its views take the image's.
@@ -317,6 +323,13 @@ pub(crate) struct TextureInner {
     /// draw bound it to a slot written or read at a level other than the constant 0, and given
     /// back with it.
     levels: Made<LevelRun>,
+    /// Of an `RG32Uint` texture made for atomics, its run of level elements that holds the 64-bit
+    /// view of each of its levels, once a dispatch or a draw bound it to a slot whose `ulong`
+    /// texels a texture atomic updates, or may reach it through a handle there; given back with it.
+    words: Made<LevelRun>,
+    /// Its run of the views its `read_form` names, of another format than its own, once a
+    /// dispatch or a draw bound it to a slot read as storage, and given back with it.
+    read_levels: Made<LevelRun>,
     /// Whether its index's element of set 2 is its second plane, a texture of a format Metal holds
     /// in two planes, which only the functions the runtime lowers for it read
     /// ([`TextureObject::two_plane`], [`Gauge::TwoPlaneTextures`]).
@@ -412,9 +425,10 @@ struct Planes {
     /// kernel and its load draw convert by (`metal2vulkan::pipeline::OwnKernel::YCbCrStore`,
     /// `YCbCrDraw::LoadConverted`). `None` for any other texture.
     converted: Option<ConvertedPlanes>,
-    /// A converted texture's run of set 1's level elements, its two planes' storage views, which
-    /// its store writes through, taken at the first pass that stores it and kept for its life
-    /// ([`Texture::ycbcr_store_run`]).
+    /// A run of set 1's level elements that holds the two planes' storage views, which a converted
+    /// texture's store, and a function's write of a 4:4:4 texture, write through: taken at the
+    /// first pass that stores it, or the first dispatch or draw that binds it to a slot it writes,
+    /// and kept for its life ([`TextureInner::planes_run`]).
     store_run: Made<LevelRun>,
     /// A converted texture of unknown usage whose planes take no store, as the device's linear
     /// tiling of a plane's format lacks what the store's storage view asks of it
@@ -607,6 +621,8 @@ impl Drop for Planes {
 struct Answered {
     descriptor: TextureDescriptor,
     word: Option<u32>,
+    /// The form of a function's write into both planes ([`planes_alias`]).
+    alias: Option<StorageAlias>,
     planes: Box<Planes>,
 }
 
@@ -614,9 +630,9 @@ struct Answered {
 /// and the single-level storage views made for its elements, one of each of the texture's levels
 /// in order, from its second level where its first element holds the texture's own storage view
 /// ([`TextureInner::storage_view`]), which goes with its image or its [`Views`]; none where the
-/// texture has no storage element, whose run stays null, and none for a converted texture's store
-/// run, whose elements hold its planes' own storage views ([`Texture::ycbcr_store_run`]), which go
-/// with their images.
+/// texture has no storage element, whose run stays null, and none for the run of a texture held as
+/// its planes, whose elements hold the planes' own storage views ([`TextureInner::planes_run`]),
+/// which go with their images.
 pub(crate) struct LevelRun {
     first: u32,
     /// The levels it was taken for (`Arrays::place_levels`).
@@ -628,6 +644,39 @@ pub(crate) struct LevelRun {
     /// Whether the textures' level table names the run ([`TextureObject::name_levels`]).
     named: Made<()>,
 }
+
+/// Which views of a texture's levels a run of set 1's level elements holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LevelViews {
+    /// The storage views of its levels, its storage alias's where it has one.
+    Own = 0,
+    /// The 64-bit views (`R64_UINT`) of an `RG32Uint` texture made for atomics ([`WORD_TEXELS`]),
+    /// each texel its `ulong`, the red channel's 32 bits low, through which every access of a slot
+    /// or a handle goes in a function that updates its texels by a texture atomic.
+    Words = 1,
+}
+
+impl LevelViews {
+    /// Those of `bits`, bit `i` the views `i`.
+    pub(crate) fn of(bits: u8) -> impl Iterator<Item = LevelViews> {
+        [LevelViews::Own, LevelViews::Words]
+            .into_iter()
+            .filter(move |&views| bits & 1 << views as u8 != 0)
+    }
+
+    /// The table that names a texture's run of them to a function that reaches it through a handle.
+    pub(crate) fn table(self) -> IndexTable {
+        match self {
+            LevelViews::Own => IndexTable::HandleLevels,
+            LevelViews::Words => IndexTable::HandleWords,
+        }
+    }
+}
+
+/// The format through which a texture atomic updates an `RG32Uint` texel as one 64-bit word
+/// (`shaderImageInt64Atomics`), of the same compatibility class: the image of a texture made for
+/// atomics lists it for its views ([`word_views`]).
+const WORD_TEXELS: vk::Format = vk::Format::R64_UINT;
 
 /// What holds a texture's texels ([`TextureInner`]'s `body`).
 enum Body {
@@ -2685,7 +2734,7 @@ pub(crate) enum Backing {
 /// The unit of a copy between an image and bytes or another image: the aspect, an element's
 /// bytes and the texels an element covers.
 #[derive(Clone, Copy)]
-#[cfg_attr(all(test, any(m2v_gpu, m2v_cpu_icd)), derive(PartialEq))]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct CopyUnit {
     pub(crate) aspect: vk::ImageAspectFlags,
     pub(crate) bytes: u32,
@@ -2811,11 +2860,13 @@ impl Drop for TextureInner {
             core.pool.release(core, Free::Fetched(element, view));
         }
         // Its run's elements go null before its views go.
-        let levels = self.levels.take();
+        let levels = (self.levels.take().into_iter())
+            .chain(self.read_levels.take())
+            .chain(self.words.take());
         // A converted texture's store run likewise, whose elements hold its planes' own storage
         // views: those go with the images, the chroma plane's, which the planes keep, after them.
         let store = (self.planes.as_mut()).and_then(|planes| planes.store_run.take());
-        for run in levels.into_iter().chain(store) {
+        for run in levels.chain(store) {
             let LevelRun {
                 first,
                 levels,
@@ -3092,7 +3143,7 @@ impl Device {
             // format query may answer for a 2D image that is not cube-compatible (Vulkan's
             // "Allowed Extent Values": `maxImageDimension2D`, at least 4,096). The widest is
             // planned.
-            let plan = match self.prepare(&at(LINEAR_WIDTHS[LINEAR_WIDTHS.len() - 1])) {
+            let plan = match self.prepare_over(&at(LINEAR_WIDTHS[LINEAR_WIDTHS.len() - 1])) {
                 Ok((_, plan, _)) => plan,
                 Err(error) if usage == read => return Err(error),
                 Err(_) => continue,
@@ -3146,7 +3197,7 @@ impl Device {
             for width in LINEAR_WIDTHS {
                 let mut d = TextureDescriptor::new(TextureType::Type2D, pixel_format, width, 3);
                 d.usage = usage;
-                let (shape, plan) = match self.prepare(&d) {
+                let (shape, plan) = match self.prepare_over(&d) {
                     Ok((shape, plan, _)) => (shape, plan),
                     Err(error) if usage == read => return Err(error),
                     Err(_) => break,
@@ -3231,7 +3282,7 @@ impl Device {
     /// where it makes none.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn linear_memory_alignment(&self, d: &TextureDescriptor) -> Option<u64> {
-        let (shape, plan, _) = self.prepare(d).ok()?;
+        let (shape, plan, _) = self.prepare_over(d).ok()?;
         linear_layout(self.core(), d, &shape, &plan).map(|(_, needs)| needs.alignment)
     }
 
@@ -3239,7 +3290,7 @@ impl Device {
     /// advertises for its subresource (`VkSubresourceLayout::size`), `None` where it makes none.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn linear_subresource_size(&self, d: &TextureDescriptor) -> Option<u64> {
-        let (shape, plan, _) = self.prepare(d).ok()?;
+        let (shape, plan, _) = self.prepare_over(d).ok()?;
         linear_layout(self.core(), d, &shape, &plan).map(|(layout, _)| layout.size)
     }
 
@@ -3252,7 +3303,7 @@ impl Device {
         d: &TextureDescriptor,
     ) -> Option<bool> {
         let d = buffer.over_descriptor(d);
-        let (shape, plan, _) = self.prepare(&d).ok()?;
+        let (shape, plan, _) = self.prepare_over(&d).ok()?;
         let (_, needs) = linear_layout(self.core(), &d, &shape, &plan)?;
         Some(needs.memory_type_bits & Ground::of(self.core(), buffer).memory_types != 0)
     }
@@ -3467,6 +3518,18 @@ impl Device {
         let (shape, usage) = own_checks(&d)?;
         let plan = plan(self.core(), &d, usage, &shape)?;
         Ok((shape, plan, usage))
+    }
+
+    /// [`prepare`](Self::prepare) of a texture whose image lies over a buffer or is a surface's
+    /// plane, with the plan of an image of the texture's own format ([`Plan::own_format`]).
+    ///
+    /// Err: as [`prepare`](Self::prepare).
+    fn prepare_over(
+        &self,
+        descriptor: &TextureDescriptor,
+    ) -> Result<(Shape, Plan, TextureUsage), Error> {
+        let (shape, plan, usage) = self.prepare(descriptor)?;
+        Ok((shape, plan.own_format(), usage))
     }
 
     /// [`prepare`](Self::prepare) of a texture of the runtime's own that the samples of `aspect` of
@@ -3685,6 +3748,7 @@ impl Device {
             format: plan.format,
             storage_reads: plan.storage_reads,
             alias: plan.alias,
+            read_form: plan.read_form,
             views_usage: None,
             attachment_word: None,
             unit: plan.unit,
@@ -3702,6 +3766,8 @@ impl Device {
             attachments: AttachmentViews::default(),
             shadow: None,
             levels: Made::default(),
+            words: Made::default(),
+            read_levels: Made::default(),
             two_plane: false,
             clear_converted,
             plain: false,
@@ -4214,12 +4280,11 @@ impl Device {
                     .filter(|plane| plane.home != vk::ImageLayout::ATTACHMENT_OPTIMAL)
                     .and_then(|plane| plane.sampled.map(|view| (view, plane.home)))
             });
-        // A converted texture's planes are written by its passes' store alone, through their run
-        // of level elements (`Texture::ycbcr_store_run`): its luma plane's storage view is no
-        // element of its index, and the texture stores nothing a shader writes
-        // (`TextureInner::stores`).
-        let converted = (answered.as_ref()).is_some_and(|a| a.planes.converted.is_some());
-        let element_storage = storage.filter(|_| !converted);
+        // A YCbCr texture's planes are written by its passes' store and by a function's write at a
+        // slot, through their run of level elements (`TextureInner::planes_run`): its luma plane's
+        // storage view is no element of its index, where a write through its resource ID would
+        // store its red as the luma code (`TextureInner::stores`).
+        let element_storage = storage.filter(|_| answered.is_none());
         // Over a buffer in an image of its own for its pitch, its rows, which its index's
         // texel-buffer elements hold ([`TexelRows`]).
         let rows = match (&named, index) {
@@ -4284,15 +4349,17 @@ impl Device {
         if two_plane && unasked.is_none() {
             core.counters.rise(Gauge::TwoPlaneTextures);
         }
-        // A two-plane YCbCr texture answers its own descriptor and word; its copy unit is its luma
-        // plane's, which every copy of its bytes moves ([`TextureObject::unit`]).
-        let (descriptor, word, planes) = match answered {
+        // A two-plane YCbCr texture answers its own descriptor and word, and its writes' form; its
+        // copy unit is its luma plane's, which every copy of its bytes moves
+        // ([`TextureObject::unit`]).
+        let (descriptor, word, alias, planes) = match answered {
             Some(answered) => (
                 answered.descriptor,
                 answered.word.unwrap_or(plan.word),
+                answered.alias,
                 Some(answered.planes),
             ),
-            None => (d, plan.word, None),
+            None => (d, plan.word, plan.alias, None),
         };
         let clear_converted = formats::clear_converted(descriptor.pixel_format);
         let mut inner = TextureInner {
@@ -4302,7 +4369,8 @@ impl Device {
             body: Body::Image(image),
             format: plan.format,
             storage_reads: plan.storage_reads,
-            alias: plan.alias,
+            alias,
+            read_form: plan.read_form,
             views_usage,
             attachment_word: plan.attachment_word,
             unit: plan.unit,
@@ -4320,6 +4388,8 @@ impl Device {
             attachments: AttachmentViews::default(),
             shadow,
             levels: Made::default(),
+            words: Made::default(),
+            read_levels: Made::default(),
             two_plane,
             clear_converted,
             plain: false,
@@ -4441,7 +4511,7 @@ impl Device {
 
 /// What a texture is made of, decided before anything is made.
 #[derive(Clone)]
-#[cfg_attr(all(test, any(m2v_gpu, m2v_cpu_icd)), derive(PartialEq))]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Plan {
     format: vk::Format,
     usage: vk::ImageUsageFlags,
@@ -4466,6 +4536,12 @@ pub(crate) struct Plan {
     /// views of the alias are the run of level elements a slot's variant reads
     /// ([`TextureObject::hold_levels`]).
     alias: Option<StorageAlias>,
+    /// How a function reads as storage a texture made for shader reads and writes that has a
+    /// storage view of its own, whose format the device does not read without a format
+    /// ([`read_form`]): its own view under a declaration of its format, or a view of its format's
+    /// storage alias, which the image lists. Its writes at any other slot, and its bytes, are what
+    /// they are without it.
+    read_form: Option<StorageAlias>,
     /// Whether a storage view of the plan's format reads without a format: the format's
     /// `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`, the format query a translator's
     /// storage read by the formats' own bits takes, which a device without
@@ -4491,9 +4567,16 @@ pub(crate) struct Plan {
     /// (`VUID-VkImageCreateInfo-pNext-06722`), whose views (sampled, storage) take the usage that
     /// format holds ([`Plan::own_views`]: `VUID-VkImageViewCreateInfo-usage-02274`, `-08931`).
     /// Its attachment views are of the word's format ([`TextureObject::attachment`]), and copies
-    /// move its bytes, the two formats' texels being the same size. `None` for every other
-    /// texture: a multisampled one, and one whose usage lacks `RenderTarget`, among them.
+    /// move its bytes, the two formats' texels being the same size. So is the image of a texture
+    /// whose usage lacks `RenderTarget`, which plain Metal renders into too, and whose levels only
+    /// a draw through the word makes ([`Plan::passed_word`]). `None` for every other texture, a
+    /// multisampled one among them.
     attachment_word: Option<WordAttachment>,
+    /// What an image of the texture's own format lists for its views, of a texture whose usage
+    /// lacks `RenderTarget` and whose image is its word's (`attachment_word`): the image it is made
+    /// with where it lies over a buffer or is a surface's plane ([`Plan::own_format`]). `None` for
+    /// every other texture.
+    own_formats: Option<Vec<vk::Format>>,
     /// A pass renders the image's depth at sample positions of its own
     /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions)):
     /// the image is made with `VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT`, which
@@ -4534,8 +4617,9 @@ pub(crate) struct Plan {
     /// `RenderTarget` usage, where the format's features hold the attachment and the device's image
     /// format query makes the image with it at the texture's extent ([`plan`]). So does a 3D
     /// texture of more than one level made for views in other formats, whose levels through such a
-    /// view the runtime draws (`crate::blit`'s levels). A linear image in place over a buffer takes
-    /// it on its own terms (`linear_resolves`).
+    /// view the runtime draws (`crate::blit`'s levels), and a texture whose image is its word's
+    /// ([`Plan::passed_word`]). A linear image in place over a
+    /// buffer takes it on its own terms (`linear_resolves`).
     resolves: bool,
     /// The linear image of a texture in place over a buffer of the runtime's own memory takes the
     /// colour attachment usage too, so that a pass resolves into it as into the optimal image of
@@ -4621,6 +4705,44 @@ impl Plan {
         usage
     }
 
+    /// The word through which a pass renders into a texture of `d` and the plan that is no render
+    /// target, and `generate_mipmaps` draws its levels (`crate::blit`'s levels): of a one-sample
+    /// texture whose format the device samples as itself and renders as its word alone
+    /// (`WordAttachment::of`). `None` for every other texture.
+    fn passed_word(&self, core: &Core, d: &TextureDescriptor) -> Option<WordAttachment> {
+        let pf = d.pixel_format;
+        if d.sample_count != 1 || self.attachment_word.is_some() {
+            return None;
+        }
+        let word = WordAttachment::of(pf, core.translator.profile())?;
+        (formats::direct_format(pf).map(vk::Format::from) == Some(self.format)).then_some(word)
+    }
+
+    /// Makes the image one of `word`'s format, which its attachment views are of
+    /// (`attachment_word`), and keeps what the image of the texture's own format lists
+    /// (`own_formats`).
+    fn hold_word(&mut self, word: WordAttachment) {
+        self.own_formats = Some(self.view_formats.clone());
+        list_word(&mut self.view_formats, self.format, word);
+        self.attachment_word = Some(word);
+    }
+
+    /// The plan with an image of the texture's own format, where [`hold_word`](Self::hold_word)
+    /// made it one of the word's: no pass renders or resolves into it.
+    fn own_format(mut self) -> Plan {
+        self.drop_word();
+        self
+    }
+
+    /// [`own_format`](Self::own_format), of the plan in place.
+    fn drop_word(&mut self) {
+        if let Some(own) = self.own_formats.take() {
+            self.view_formats = own;
+            self.attachment_word = None;
+            self.resolves = false;
+        }
+    }
+
     /// Gives a texture of `d` made for shader writes and not for reads a sampled view where it has
     /// more than one level: a function that asks an argument buffer's `write` texture for its level
     /// count reads it there, as no storage view has one (VUID-StandaloneSpirv-
@@ -4673,6 +4795,7 @@ impl Plan {
             sampled: None,
             storage: false,
             alias: None,
+            read_form: None,
             attachment_reads: false,
             resolves: false,
             linear_resolves: false,
@@ -4682,6 +4805,7 @@ impl Plan {
             plane_loop: false,
             plane_inputs: false,
             view_formats: self.view_formats.clone(),
+            own_formats: self.own_formats.clone(),
             ..*self
         }
     }
@@ -4741,6 +4865,7 @@ impl Plan {
             read: self.read,
             storage: false,
             alias: None,
+            read_form: None,
             storage_reads: false,
             home: match (looped, self.read, inputs) {
                 (true, _, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
@@ -4750,6 +4875,7 @@ impl Plan {
             },
             extended: false,
             attachment_word: None,
+            own_formats: None,
             attachment_reads: false,
             aspects: vk::ImageAspectFlags::COLOR,
             unit: None,
@@ -4806,6 +4932,7 @@ impl Plan {
             extended: false,
             alias: None,
             view_formats: self.view_formats.clone(),
+            own_formats: self.own_formats.clone(),
             ..*self
         }
     }
@@ -4932,7 +5059,8 @@ pub(crate) fn slices(d: &TextureDescriptor) -> u32 {
 /// extended for its views' storage (`Plan::extended`), extended too. Where the texture is the
 /// counted copy, why ([`OverCause`]). Where it lies in place in a block of the runtime's own,
 /// whether its linear image takes the colour attachment usage for a pass's resolves
-/// (`Plan::linear_resolves`).
+/// (`Plan::linear_resolves`). `plan` is left with the image of the texture's own format, in place
+/// or copied, where it is no render target ([`Plan::own_format`]).
 fn check_over(
     core: &Core,
     d: &TextureDescriptor,
@@ -4942,6 +5070,7 @@ fn check_over(
     rows: (u64, u64),
 ) -> Result<Result<Laid, OverCause>, Error> {
     over_rows(d, plan, ground, rows)?;
+    plan.drop_word();
     let base = match ground.kind {
         Ok(laid) => laid,
         Err(cause) => return Ok(Err(cause)),
@@ -5088,8 +5217,7 @@ fn tiled_levels(core: &Core, d: &TextureDescriptor, plan: &Plan) -> Result<(), E
         [plan.format, plan.image_format()],
     );
     if blits.is_empty() || !crate::blit::makes_levels(core, held, formats, blits) {
-        let pixel_format = d.pixel_format;
-        return Err(Error::Unsupported(Gap::MipmapFilter { pixel_format }));
+        return Err(crate::blit::unfiltered(d));
     }
     Ok(())
 }
@@ -5516,9 +5644,10 @@ fn over_texel(d: &TextureDescriptor, plan: &Plan) -> Result<u64, Error> {
 /// The format features an image of `usage` is used by in a view of `format`, which a linear image
 /// is to keep where the device's optimal image of that format has them: copies (a blit encoder's
 /// copies and fills are transfers; the runtime records no image blit); sampling and its linear
-/// filter; a shader's reads and writes without a format; its atomics, in `R32_UINT` and
-/// `R32_SINT` alone; rendering and blending. A texture atomic reaches an image only through a view
-/// of one of those two formats: Metal's texture atomics need an `R32Uint` or `R32Sint` texture,
+/// filter; a shader's reads and writes without a format; its atomics, in `R32_UINT`, `R32_SINT` and
+/// `R64_UINT` alone; rendering and blending. A texture atomic reaches an image only through a view
+/// of one of those three formats: Metal's texture atomics need an `R32Uint` or `R32Sint` texture,
+/// or an `RG32Uint` one, whose `ulong` texels they reach through its 64-bit view ([`WORD_TEXELS`]),
 /// and the translator refuses an atomic on a texture of any other texel type (`atomic_format` in
 /// its `lower::texture::slot`), so no other format's optimal atomic is asked of its linear tiling.
 /// A texture over a buffer takes this test in each format its image lists ([`linear_keeps`]), as
@@ -5534,7 +5663,10 @@ pub(crate) fn kept_features(
     }
     if usage.contains(vk::ImageUsageFlags::STORAGE) {
         kept |= F::STORAGE_IMAGE | F::STORAGE_READ_WITHOUT_FORMAT | F::STORAGE_WRITE_WITHOUT_FORMAT;
-        if matches!(format, vk::Format::R32_UINT | vk::Format::R32_SINT) {
+        if matches!(
+            format,
+            vk::Format::R32_UINT | vk::Format::R32_SINT | WORD_TEXELS
+        ) {
             kept |= F::STORAGE_IMAGE_ATOMIC;
         }
     }
@@ -6147,20 +6279,23 @@ fn planned(
     let volume = d.texture_type == TextureType::Type3D
         && d.mipmap_level_count > 1
         && usage.contains(TextureUsage::PIXEL_FORMAT_VIEW);
+    let layered = matches!(
+        d.texture_type,
+        TextureType::Type2D | TextureType::Type2DArray | TextureType::Cube | TextureType::CubeArray
+    );
+    // One whose format the device renders as its word alone is an image of the word's format, which
+    // takes the usage (`Plan::passed_word`), and so is a 3D texture of more than one level, for its
+    // levels.
+    let word = (plan.passed_word(core, d)).filter(|_| layered || d.mipmap_level_count > 1);
+    if let Some(word) = word {
+        plan.hold_word(word);
+    }
     plan.resolves = plan.samples == vk::SampleCountFlags::TYPE_1
         && plan.aspects == vk::ImageAspectFlags::COLOR
         && !image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-        && plan
-            .supported
-            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-        && (volume
-            || matches!(
-                d.texture_type,
-                TextureType::Type2D
-                    | TextureType::Type2DArray
-                    | TextureType::Cube
-                    | TextureType::CubeArray
-            ));
+        && (word.is_some()
+            || ((plan.supported).contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                && (volume || layered)));
     let resolve_usage = match plan.resolves {
         true => vk::ImageUsageFlags::COLOR_ATTACHMENT,
         false => vk::ImageUsageFlags::empty(),
@@ -6175,19 +6310,22 @@ fn planned(
     );
     let mut properties = ask(&query);
     // Where the query does not make the image with the attachment usage at the texture's
-    // samples, extent and layers, it is made without it, and a pass does not resolve into it.
+    // samples, extent and layers, it is made without it, of its own format, and a pass does not
+    // resolve into it.
+    let samples = plan.samples;
     let fits = |properties: &Option<vk::ImageFormatProperties>| {
         properties.is_some_and(|p| {
             let max = [p.max_extent.width, p.max_extent.height, p.max_extent.depth];
-            p.sample_counts.contains(plan.samples)
+            p.sample_counts.contains(samples)
                 && shape.extent.iter().zip(max).all(|(&e, m)| e <= m)
                 && shape.layers <= p.max_array_layers
         })
     };
     if plan.resolves && !fits(&properties) {
         plan.resolves = false;
-        query.usage = image_usage;
-        query.flags = plan.flags(shape) | cube_flag(cube);
+        plan.drop_word();
+        let flags = plan.flags(shape) | cube_flag(cube);
+        query = plan.query(shape, vk::ImageTiling::OPTIMAL, image_usage, flags);
         properties = ask(&query);
     }
     // A square 2D array whose format the device does not make cube-compatible is made without
@@ -6205,7 +6343,6 @@ fn planned(
     // Whether the query makes the image at the texture's sample count. The query intersects the
     // counts of each usage, and the sampled usage's can be fewer than the attachment's (a
     // sampled integer format's need be one alone, any other format's one and four).
-    let samples = plan.samples;
     let takes = |properties: &Option<vk::ImageFormatProperties>| {
         properties.is_some_and(|p| p.sample_counts.contains(samples))
     };
@@ -6298,6 +6435,18 @@ fn planned(
     Ok(plan)
 }
 
+/// Adds `word`'s format to `list`, the formats an image lists for its views, with `own`, the
+/// texture's, where the image was not mutable.
+fn list_word(list: &mut Vec<vk::Format>, own: vk::Format, word: WordAttachment) {
+    let word: vk::Format = word.word_format().into();
+    if list.is_empty() {
+        list.push(own);
+    }
+    if !list.contains(&word) {
+        list.push(word);
+    }
+}
+
 /// `form`'s `plan` of a texture of `d` and `usage`, with the formats its image lists for its views
 /// ([`view_formats`], and its word's where it renders through it, `Plan::attachment_word`), and
 /// extended for their storage where `extend` and the texture takes it (`Plan::extended`): the
@@ -6315,13 +6464,13 @@ fn listed(
     // A texture that renders through its word is an image of the word's format that lists its
     // own (`Plan::attachment_word`).
     if let Some(word) = plan.attachment_word {
-        let word: vk::Format = word.word_format().into();
+        list_word(&mut view_formats, plan.format, word);
+    }
+    if word_views(profile, (pf, usage), &plan) {
         if view_formats.is_empty() {
             view_formats.push(plan.format);
         }
-        if !view_formats.contains(&word) {
-            view_formats.push(word);
-        }
+        view_formats.push(WORD_TEXELS);
     }
     let written = usage.contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
     // A texture made for shader writes whose own format the device does not store is written
@@ -6337,6 +6486,18 @@ fn listed(
             view_formats.push(alias.format);
         }
     }
+    // One read as storage through a view of another format lists that (`Plan::read_form`).
+    plan.read_form = (written && usage.contains(TextureUsage::SHADER_READ) && plan.storage)
+        .then(|| read_form(profile, pf, &plan))
+        .flatten();
+    if let Some(form) = plan.read_form.filter(|form| form.format != plan.format) {
+        if view_formats.is_empty() {
+            view_formats.push(plan.format);
+        }
+        if !view_formats.contains(&form.format) {
+            view_formats.push(form.format);
+        }
+    }
     plan.view_formats = view_formats;
     plan.extended = extend && written && !plan.storage && (stored || alias.is_some());
     if plan.extended {
@@ -6345,6 +6506,23 @@ fn listed(
         plan.storage = plan.padded_storage(profile, alias);
     }
     plan
+}
+
+/// Whether an image of `plan`, of a texture of `pf` and `usage`, lists the 64-bit format a texture
+/// atomic updates a `ulong` texel through ([`WORD_TEXELS`]): Metal's texture atomics take a `ulong`
+/// texture of `RG32Uint` with `ShaderAtomic` usage alone, and the device takes them where it enables
+/// `shaderImageInt64Atomics`, whose optimal tiling of the format has them. No other texture is made
+/// so, nor any on a device without the feature: the list makes the image mutable, which may cost it
+/// its compression.
+fn word_views(
+    profile: &metal2vulkan::device::DeviceProfile,
+    (pf, usage): (PixelFormat, TextureUsage),
+    plan: &Plan,
+) -> bool {
+    pf == PixelFormat::RG32Uint
+        && usage.contains(TextureUsage::SHADER_ATOMIC)
+        && plan.storage
+        && profile.image_int64_atomics()
 }
 
 /// Whether a format held so gives Metal's values through its view, with no conversion in the
@@ -6439,6 +6617,28 @@ pub(crate) struct StorageAlias {
     pub(crate) form: AliasForm,
 }
 
+impl StorageAlias {
+    /// The alias of a view in `pf` of the texture of this one, which is held as its two planes over
+    /// a surface whose range and matrix its form holds.
+    fn of_planes(self, pf: PixelFormat) -> Option<StorageAlias> {
+        let AliasForm::Choice(choice) = self.form else {
+            return None;
+        };
+        let conversion = match choice.class {
+            StorageImageClass::Planes(PlaneStore::Converted(range, matrix))
+            | StorageImageClass::Planes(PlaneStore::Encoded(range, matrix)) => (range, matrix),
+            // The codes themselves, which no twin encodes.
+            StorageImageClass::Planes(_) => return Some(self),
+            _ => return None,
+        };
+        let choice = formats::plane_store_choice(pf, conversion)?;
+        Some(StorageAlias {
+            form: AliasForm::Choice(choice),
+            ..self
+        })
+    }
+}
+
 /// What a variant of a function lowers a slot bound to a texture written through its storage
 /// alias under. The key of such a variant holds it ([`crate::kernel_map::Aliases`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -6492,6 +6692,46 @@ fn storage_alias(
     };
     Some(StorageAlias {
         format,
+        form: AliasForm::Choice(choice),
+    })
+}
+
+/// The form of a function's write of a texture of `pf` held as its two planes over a surface of
+/// `conversion`'s range and matrix: into both planes, through the run of level elements that holds
+/// their storage views ([`TextureInner::planes_run`]), its luma plane an image of `luma`. `None`
+/// for a format whose texels a write leaves as they are, or whose write is not built
+/// (`metal::format::plane_store_choice`).
+fn planes_alias(
+    pf: PixelFormat,
+    conversion: (YCbCrRange, YCbCrMatrix),
+    luma: PixelFormat,
+) -> Option<StorageAlias> {
+    let choice = formats::plane_store_choice(pf, conversion)?;
+    let format = formats::direct_format(luma)?.into();
+    Some(StorageAlias {
+        format,
+        form: AliasForm::Choice(choice),
+    })
+}
+
+/// How a slot reads as storage a texture of `pf` that `plan` stores through a view of its own
+/// format, where the device does not read that format without one (`Plan`'s `storage_reads`): the
+/// format's storage choice for a slot that reads and writes it
+/// (`metal::format::storage_image_choice`), which declares a format: its own (`RG11B10Float`,
+/// `RGB10A2Unorm`), or that of its storage alias where no SPIR-V image format names its own
+/// (`BGRA8Unorm`, `BGR10A2Unorm`). `None` for one read without a format, and for one with no such
+/// choice (`B5G6R5Unorm`).
+fn read_form(
+    profile: &metal2vulkan::device::DeviceProfile,
+    pf: PixelFormat,
+    plan: &Plan,
+) -> Option<StorageAlias> {
+    if plan.storage_reads || plan.emulation != FormatEmulation::Direct {
+        return None;
+    }
+    let choice = formats::storage_image_choice(pf, profile).ok()?;
+    (choice.vk_format != metal2vulkan::vk::Format::UNDEFINED).then(|| StorageAlias {
+        format: choice.vk_format.into(),
         form: AliasForm::Choice(choice),
     })
 }
@@ -6729,10 +6969,12 @@ fn form(
         read,
         storage,
         alias: None,
+        read_form: None,
         storage_reads,
         home,
         extended: false,
         attachment_word,
+        own_formats: None,
         positions: false,
         attachment_reads: false,
         aspects,
@@ -8602,6 +8844,55 @@ impl TextureInner {
             .then_some(&planes.plane)
     }
 
+    /// The chroma plane a function's write of it at a slot stores into beside its own image: of a
+    /// 4:4:4 texture held as its planes, or a view of one in its own format, made for shader writes
+    /// ([`planes_alias`]). `None` for any other texture.
+    pub(crate) fn stored_plane(&self) -> Option<&Arc<TextureInner>> {
+        self.alias?;
+        self.surface_plane()
+    }
+
+    /// The run of set 1's level elements that holds the storage views of the two planes of a
+    /// texture held as them: the luma plane's at its first element, the chroma plane's at the next,
+    /// each its image's own, out of every resource ID's reach (`Arrays::place_levels`). A converted
+    /// texture's store writes through it, and so does a function's write of a 4:4:4 texture at a
+    /// slot. Taken at the first of either and kept for the life of the texture that owns the
+    /// planes, a view's parent: its drop gives the run back before its images' views go.
+    ///
+    /// Err: [`Gap::YCbCrPlanes`] of [`YCbCrPlanesGap::RenderTarget`] for a texture whose planes are
+    /// not both made for storage; [`Limit::LevelElements`] where no run of two elements is free.
+    fn planes_run(&self) -> Result<&LevelRun, Error> {
+        let inner = self.root();
+        let gap = || {
+            Error::Unsupported(Gap::YCbCrPlanes {
+                pixel_format: inner.descriptor.pixel_format,
+                cause: YCbCrPlanesGap::RenderTarget,
+            })
+        };
+        let planes = inner.planes.as_ref().ok_or_else(gap)?;
+        planes.store_run.ensure(|| {
+            // Both planes are made for shader writes, each image so with its storage view, or
+            // neither is (`Buffer::new_ycbcr_texture`).
+            let views = [inner.imaged().storage, planes.plane.imaged().storage];
+            let [Some(luma), Some(chroma)] = views else {
+                return Err(gap());
+            };
+            let (core, planes, levels) = (&inner.core, [luma, chroma], 2);
+            // SAFETY: each view is live, of the device and of a plane's image, at home in the
+            // general layout, until the texture's drop gives back the run before its images go.
+            let first = unsafe {
+                (core.arrays).place_levels(&core.device, &core.counters, levels, &planes)?
+            };
+            Ok(LevelRun {
+                first,
+                levels,
+                views: Vec::new(),
+                stored: Made::default(),
+                named: Made::default(),
+            })
+        })
+    }
+
     /// A command that reaches the texture reaches its surface's second plane too.
     pub(crate) fn plane_texture(&self) -> Option<&Arc<TextureInner>> {
         self.surface_plane()
@@ -9135,41 +9426,51 @@ impl TextureInner {
                 .is_some_and(ConvertedLayout::encoded)
     }
 
+    /// Whether it is held in two planes of which the first is an extended-range format's UNORM
+    /// codes (`RGB10A8_2P_XR10`), read by shaders.
+    fn holds_extended_planes(&self) -> bool {
+        self.two_plane && self.emulation == FormatEmulation::ExtendedRangeUnorm
+    }
+
     /// The gauges that count it live as a texture a handle may name whose texels only a content
     /// lowered for them reads as Metal's: held in two planes ([`Gauge::TwoPlaneTextures`]), and
-    /// there of an `_sRGB` format ([`Gauge::SrgbPlaneTextures`]), of
-    /// `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` ([`Gauge::XrSrgbTextures`]) or of codes that need the map
-    /// ([`Gauge::CodedTextures`]). One shaders are made to read counts from its making. A render
-    /// target they are not made to read counts from the first read an encoder declares of it
+    /// there of an `_sRGB` format ([`Gauge::SrgbPlaneTextures`]) or of extended-range codes
+    /// ([`Gauge::ExtendedPlaneTextures`]), of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`
+    /// ([`Gauge::XrSrgbTextures`]) or of codes that need the map ([`Gauge::CodedTextures`]). One
+    /// shaders are made to read counts from its making. A render target they are not made to read
+    /// counts from the first read an encoder declares of it
     /// ([`note_declared_read`](Self::note_declared_read)), so that while nothing reads one no
     /// other work runs, or waits for, a content lowered for it. Each until its drop.
     fn counted_kinds(&self) -> impl Iterator<Item = Gauge> {
-        let declared = (self.declared.load(Ordering::Relaxed))
-            .then(|| self.unasked_kind())
-            .flatten();
+        let declared = (self.declared.load(Ordering::Relaxed)).then(|| self.unasked_kinds());
         let asked = self.unasked.is_none();
         let made = [
             (asked && self.two_plane).then_some(Gauge::TwoPlaneTextures),
             (asked && self.holds_srgb_planes()).then_some(Gauge::SrgbPlaneTextures),
             (asked && self.holds_xr_srgb()).then_some(Gauge::XrSrgbTextures),
             (asked && self.holds_codes()).then_some(Gauge::CodedTextures),
+            (asked && self.holds_extended_planes()).then_some(Gauge::ExtendedPlaneTextures),
         ];
-        made.into_iter().chain([declared]).flatten()
+        (made.into_iter())
+            .chain(declared.into_iter().flatten())
+            .flatten()
     }
 
-    /// The gauge that counts it once a read of it is declared, where it is an extended-range render
+    /// The gauges that count it once a read of it is declared, where it is an extended-range render
     /// target shaders are not made to read but do ([`unasked`]), or one made for the views that
-    /// are so.
-    fn unasked_kind(&self) -> Option<Gauge> {
-        self.unasked?;
-        if self.emulation != FormatEmulation::ExtendedRangeUnorm {
-            return None;
+    /// are so; none for any other.
+    fn unasked_kinds(&self) -> [Option<Gauge>; 2] {
+        if self.unasked.is_none() || self.emulation != FormatEmulation::ExtendedRangeUnorm {
+            return [None; 2];
         }
-        Some(match self.descriptor.pixel_format {
-            format if srgb_codes(format) => Gauge::XrSrgbTextures,
-            format if formats::second_plane(format).is_some() => Gauge::TwoPlaneTextures,
-            _ => Gauge::CodedTextures,
-        })
+        match self.descriptor.pixel_format {
+            format if srgb_codes(format) => [Some(Gauge::XrSrgbTextures), None],
+            format if formats::second_plane(format).is_some() => [
+                Some(Gauge::TwoPlaneTextures),
+                Some(Gauge::ExtendedPlaneTextures),
+            ],
+            _ => [Some(Gauge::CodedTextures), None],
+        }
     }
 
     /// Notes at its making, whichever call makes it, that shaders may read it as an extended-range
@@ -9193,8 +9494,9 @@ impl TextureInner {
     /// Notes that an encoder declares a read of it, which a handle makes: a render target shaders
     /// are not made to read counts live from here ([`counted_kinds`](Self::counted_kinds)).
     fn note_declared_read(&self) {
-        if let Some(gauge) = self.unasked_kind() {
-            if !self.declared.swap(true, Ordering::Relaxed) {
+        let kinds = self.unasked_kinds();
+        if kinds[0].is_some() && !self.declared.swap(true, Ordering::Relaxed) {
+            for gauge in kinds.into_iter().flatten() {
                 self.core.counters.rise(gauge);
             }
         }
@@ -9374,20 +9676,27 @@ impl TextureInner {
     }
 
     /// A single-level storage view of each of its `levels` levels, counted from its first, of its
-    /// storage element's type, format and layers ([`storage_view_type`]): the views made for its
-    /// run of level elements ([`TextureObject::hold_levels`]).
+    /// storage element's type, format and layers ([`storage_view_type`]), or, where `form` is
+    /// given, of its alias's: the views made for its run of level elements
+    /// ([`TextureObject::hold_levels`]), or of its 64-bit format for the run of those (`of`).
     ///
     /// Err: [`Error::Vulkan`] where a view cannot be made; what was made is destroyed.
-    fn level_views(&self, levels: Range<u32>) -> Result<Vec<vk::ImageView>, Error> {
+    fn level_views(
+        &self,
+        (of, form): (LevelViews, Option<StorageAlias>),
+        levels: Range<u32>,
+    ) -> Result<Vec<vk::ImageView>, Error> {
         let shape = shape(&self.descriptor)?;
         let view_type = storage_view_type(shape.view_type);
         let [level, layer] = self.base();
         let image = self.imaged().image;
         let storage = vk::ImageUsageFlags::STORAGE;
-        // A texture written through its storage alias has level views of the alias alone.
-        let (format, usage) = match self.alias {
-            Some(alias) => (alias.format, Some(storage)),
-            None => (self.format, (self.views_usage).map(|usage| usage & storage)),
+        let (format, usage) = match (of, form) {
+            (LevelViews::Words, _) => (WORD_TEXELS, Some(storage)),
+            (LevelViews::Own, Some(alias)) => (alias.format, Some(storage)),
+            (LevelViews::Own, None) => {
+                (self.format, (self.views_usage).map(|usage| usage & storage))
+            }
         };
         let mut views = Vec::with_capacity(levels.len());
         for at in level + levels.start..level + levels.end {
@@ -9420,14 +9729,14 @@ impl TextureInner {
 
     /// The storage view its storage element names from its making, of its first level and every
     /// layer: its image's, or its own where it is a texture view; `None` for a texture without
-    /// one, a texture buffer among them. A converted texture's luma plane's storage view is its
-    /// store's alone (`Texture::ycbcr_store_run`), no element. It lives until the texture's drop
-    /// has given its elements back.
+    /// one, a texture buffer among them. The storage view of the luma plane of a texture held as
+    /// its planes is its run's alone ([`planes_run`](Self::planes_run)), no element. It lives until
+    /// the texture's drop has given its elements back.
     fn storage_view(&self) -> Option<vk::ImageView> {
-        let converted = (self.planes.as_ref()).is_some_and(|p| p.converted.is_some());
+        let planes = self.planes.is_some();
         match (&self.view, &self.body) {
             (Some(view), _) => view.views.storage,
-            (None, Body::Image(image)) => image.storage.filter(|_| !converted),
+            (None, Body::Image(image)) => image.storage.filter(|_| !planes),
             (None, Body::Texels(_)) => None,
         }
     }
@@ -9689,8 +9998,8 @@ impl Texture {
     /// it as that the device holds in a viewed form of the image format's compatibility class: its
     /// sRGB sibling whatever its usage, and with `PixelFormatView` usage, or an empty usage
     /// (Metal's `MTLTextureUsageUnknown`, which the runtime takes as every usage), every
-    /// uncompressed colour format of the same bytes a texel; such an image is mutable, with that
-    /// format list. A view
+    /// uncompressed colour format of the same bytes a texel, or the signed or unsigned form of its
+    /// BC4, BC5 or BC6H; such an image is mutable, with that format list. A view
     /// of another format takes the image's usage that its format's features hold: it has no
     /// storage element where the image has no storage usage, and renders where its format holds
     /// an attachment, else [`Gap::TextureFormat`] at the pass. `index` is given exactly where shaders reach the view, as
@@ -9915,45 +10224,12 @@ impl Texture {
     }
 
     /// The first of the run of set 1's level elements a converted texture's store writes its
-    /// planes through (`metal2vulkan::pipeline::OwnKernel::YCbCrStore`): the luma plane's storage
-    /// view at it, the chroma plane's at the next, each its image's own, out of every resource
-    /// ID's reach (`Arrays::place_levels`). Taken at the first pass that stores the texture and
-    /// kept for its life: its drop gives the run back before its images' views go.
+    /// planes through (`metal2vulkan::pipeline::OwnKernel::YCbCrStore`,
+    /// [`TextureInner::planes_run`]).
     ///
-    /// Err: [`Gap::YCbCrPlanes`] of [`YCbCrPlanesGap::RenderTarget`] for a texture without a
-    /// converted store; [`Limit::LevelElements`] where no run of two elements is free.
+    /// Err: as [`TextureInner::planes_run`].
     pub(crate) fn ycbcr_store_run(&self) -> Result<u32, Error> {
-        let inner = &self.inner;
-        let gap = || {
-            Error::Unsupported(Gap::YCbCrPlanes {
-                pixel_format: inner.descriptor.pixel_format,
-                cause: YCbCrPlanesGap::RenderTarget,
-            })
-        };
-        let planes = (inner.planes.as_ref()).filter(|planes| planes.converted.is_some());
-        let planes = planes.ok_or_else(gap)?;
-        let run = planes.store_run.ensure(|| {
-            // A converted texture's planes are made for shader writes
-            // (`Buffer::new_ycbcr_texture`), so each image has its storage view.
-            let views = [inner.imaged().storage, planes.plane.imaged().storage];
-            let [Some(luma), Some(chroma)] = views else {
-                return Err(gap());
-            };
-            let (core, planes, levels) = (&inner.core, [luma, chroma], 2);
-            // SAFETY: each view is live, of the device and of a plane's image, at home in the
-            // general layout, until the texture's drop gives back the run before its images go.
-            let first = unsafe {
-                (core.arrays).place_levels(&core.device, &core.counters, levels, &planes)?
-            };
-            Ok(LevelRun {
-                first,
-                levels,
-                views: Vec::new(),
-                stored: Made::default(),
-                named: Made::default(),
-            })
-        });
-        run.map(|run| run.first)
+        self.inner.planes_run().map(|run| run.first)
     }
 
     /// The image of floats a pass renders a two-plane RGB texture through, made on `device` at
@@ -10333,7 +10609,9 @@ impl Texture {
         // The view renders through its word where the image is of the word's format or lists it,
         // with the attachment usage (`Plan`'s `attachment_word`); else a pass's attachment of it is
         // the format's gap, as on a device without the word.
-        let attachment_word = plan.attachment_word.filter(|word| {
+        // So is it of a view that is no render target (`Plan::passed_word`).
+        let word = (plan.attachment_word).or_else(|| plan.passed_word(&inner.core, &d));
+        let attachment_word = word.filter(|word| {
             let format: vk::Format = word.word_format().into();
             image.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 && (image.format == format || image.view_formats.contains(&format))
@@ -10350,6 +10628,16 @@ impl Texture {
             && !image.surface();
         // Whether this view needs the parent image extended for storage in its own format.
         let extended = plan.storage && (image.storage.is_none() || root.alias.is_some());
+        // How a function reads the view as storage, where its own format is not read so without a
+        // format (`Plan`'s `read_form`).
+        let read = usage.contains(TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE);
+        let read_form = (read && plan.storage)
+            .then(|| read_form(inner.core.translator.profile(), d.pixel_format, &plan))
+            .flatten()
+            .filter(|form| {
+                let format = form.format;
+                format == image.format || image.view_formats.contains(&format)
+            });
         // A view whose own format the device does not store is written through a view of its
         // format's storage alias, where the image is of the alias's format or lists it and takes
         // the storage usage (`Plan`'s `alias`).
@@ -10501,6 +10789,7 @@ impl Texture {
                 format: plan.format,
                 storage_reads: plan.storage_reads,
                 alias,
+                read_form,
                 views_usage,
                 attachment_word,
                 unit: plan.unit,
@@ -10533,6 +10822,8 @@ impl Texture {
                 attachments: AttachmentViews::default(),
                 shadow,
                 levels: Made::default(),
+                words: Made::default(),
+                read_levels: Made::default(),
                 two_plane,
                 clear_converted,
                 plain: false,
@@ -10638,7 +10929,9 @@ impl Texture {
             body: Body::Image(Arc::clone(image)),
             format: inner.format,
             storage_reads: inner.storage_reads,
-            alias: None,
+            // A function's write of a 4:4:4 one stores into the same planes, by the view's format.
+            alias: inner.alias.and_then(|alias| alias.of_planes(pixel_format)),
+            read_form: None,
             views_usage: inner.views_usage,
             attachment_word: None,
             unit: inner.unit,
@@ -10656,6 +10949,8 @@ impl Texture {
             attachments: AttachmentViews::default(),
             shadow: None,
             levels: Made::default(),
+            words: Made::default(),
+            read_levels: Made::default(),
             two_plane,
             clear_converted: inner.clear_converted,
             plain: false,
@@ -12187,7 +12482,8 @@ pub(crate) trait TextureObject {
 
     /// Why no pass renders into it where its usage has no `RenderTarget`; `None` where one does,
     /// as plain Metal's does: a colour texture of one sample whose image holds its format as
-    /// itself and has the attachment usage, which it takes for the passes that resolve into it
+    /// itself, or as its word (`Plan::passed_word`), and has the attachment usage,
+    /// which it takes for the passes that resolve into it
     /// ([`resolve_attachment`](Self::resolve_attachment)).
     fn unrendered(&self) -> Option<AttachmentUsageCause> {
         let object = self.object();
@@ -12827,6 +13123,15 @@ pub(crate) trait TextureObject {
         }
     }
 
+    /// Of a texture in place over a buffer, the bytes from its first texel's to its last one's;
+    /// `None` for any other texture.
+    fn texels_span(&self) -> Option<Span> {
+        let (rows, span) = (self.rows_in_place()?, self.in_place_span()?);
+        let start = span.start + rows.start;
+        let end = start + rows.pitch * rows.count.saturating_sub(1) + rows.len;
+        Some(Span { start, end, ..span })
+    }
+
     /// Of a texture in place over a buffer, the memory a command reaches through it, as the copies
     /// over buffers track it (`crate::over`): its buffer's, whole, as for
     /// [`hazard_id`](Self::hazard_id); `None` for any other texture.
@@ -12878,8 +13183,8 @@ pub(crate) trait TextureObject {
     /// Whether a function's write of it through a slot leaves its texels as they are: a 4:2:0
     /// two-plane YCbCr texture held as its planes, which a kernel on an Apple M3 Max (macOS 27.0.1)
     /// writes nothing to and completes (the conformance cases `two-plane-usage-*`). The storage
-    /// element at its index is a null descriptor, whose writes Vulkan discards. A 4:4:4 one's texels
-    /// Metal writes.
+    /// element at its index is a null descriptor, whose writes Vulkan discards. A 4:4:4 one's write
+    /// stores into both planes ([`TextureInner::stored_plane`]).
     fn discards_writes(&self) -> bool {
         let inner = self.object();
         let halved = (formats::ycbcr_format(inner.descriptor.pixel_format))
@@ -12893,6 +13198,19 @@ pub(crate) trait TextureObject {
     /// alias's views from the run of level elements the slot's push names.
     fn alias(&self) -> Option<StorageAlias> {
         self.object().alias
+    }
+
+    /// How a function's `read_write` read, and its writes there, reach it at a slot, where its own
+    /// storage views are not read without a format ([`Plan`]'s `read_form`): a variant declares
+    /// the slot by this form's format and, where that is not its own, reads the form's views from
+    /// the run of level elements the slot's push names.
+    fn read_form(&self) -> Option<StorageAlias> {
+        self.object().read_form
+    }
+
+    /// Its `read_form` where that is a view of another format than its own.
+    fn read_alias(&self) -> Option<StorageAlias> {
+        (self.read_form()).filter(|form| form.format != self.object().format)
     }
 
     /// The raw-code conversion of an integer-backed photo plane. A precompiled function
@@ -12937,6 +13255,14 @@ pub(crate) trait TextureObject {
     /// ([`TextureInner::holds_codes`]).
     fn codes(&self) -> bool {
         self.object().holds_codes()
+    }
+
+    /// Whether it is an extended-range texture of any form, past whose edge the device blends a
+    /// border in as a code, which only a function lowered for it reads as Metal's border
+    /// (`LoweringInputs::extended_borders`).
+    fn blends_codes(&self) -> bool {
+        let object = self.object();
+        object.holds_codes() || object.holds_xr_srgb() || object.holds_extended_planes()
     }
 
     /// Whether it is a texture of a format Metal holds in two planes whose second plane is its
@@ -12987,9 +13313,13 @@ pub(crate) trait TextureObject {
     /// no storage element ([`unstored`](Self::unstored)), a view's for the image the device did not
     /// make extended for it apart (`View`'s `unextended`), or one the device cannot write without a
     /// format where `write` (a write without a format, [`unwritten`](Self::unwritten)), or read
-    /// without one where `read` (a storage read without a format, [`unread`](Self::unread)).
+    /// without one where `read` (a storage read without a format, [`unread`](Self::unread)). A
+    /// texture held as its two planes, which a slot writes, has none to read
+    /// ([`TextureInner::stored_plane`]).
     fn storage_gap(&self, write: bool, read: bool) -> Option<StorageGap> {
-        let case = if self.alias().is_some() {
+        let case = if read && self.object().stored_plane().is_some() {
+            StorageElementCase::Absent
+        } else if self.alias().is_some() {
             StorageElementCase::SlotAlias
         } else if self.unstored().is_some() {
             match &self.object().view {
@@ -13141,12 +13471,39 @@ pub(crate) trait TextureObject {
     /// (`PushField::TextureLevelBase`): its run of level elements where it holds one
     /// ([`hold_levels`](Self::hold_levels)), else its own index, whose storage element is its one
     /// level, and 0, nil's, where shaders reach it at no index. A dispatch or a draw that pushes
-    /// it held the texture's run first.
-    fn level_base(&self) -> u32 {
+    /// it held the texture's run first. Of a slot read as storage (`read`), the run of its
+    /// `read_form`'s views where those are of another format.
+    fn level_base(&self, read: bool) -> u32 {
         let inner = self.object();
-        match inner.levels.get() {
+        let run = match inner.stored_plane() {
+            Some(_) => (inner.root().planes.as_ref()).and_then(|planes| planes.store_run.get()),
+            None if read && self.read_alias().is_some() => inner.read_levels.get(),
+            None => inner.levels.get(),
+        };
+        match run {
             Some(run) => run.first,
             None => inner.index.map_or(0, |(index, _)| index),
+        }
+    }
+
+    /// The first element of the run of the same array that holds its levels' 64-bit views
+    /// (`PushField::TextureWordBase`), 0, nil's, where it holds none
+    /// ([`hold_levels`](Self::hold_levels)). A dispatch or a draw that pushes it held the run first.
+    fn word_base(&self) -> u32 {
+        self.object().words.get().map_or(0, |run| run.first)
+    }
+
+    /// The memory of its texels, where it is a texture buffer shaders reach at an index
+    /// (`PushField::TexelBufferMemory`): the address of the first in the bytes they reach of its
+    /// buffer, low word first, its width in texels and 0; zeros, nil's, for any other texture.
+    fn texel_memory(&self) -> [u32; 4] {
+        let inner = self.object();
+        match (&inner.body, &inner.named, inner.index) {
+            (Body::Texels(_), Some(named), Some(_)) => {
+                let at = named.buffer.gpu_address() + named.place.offset;
+                [at as u32, (at >> 32) as u32, inner.descriptor.width, 0]
+            }
+            _ => [0; 4],
         }
     }
 
@@ -13160,20 +13517,39 @@ pub(crate) trait TextureObject {
     /// thread of the threadgroup wrote it through another, whatever barrier of the threadgroup
     /// stands between (the README's Known gaps of textures). Made at the first dispatch or draw
     /// that binds it to a slot written or read at a level other than the constant 0, or through its
-    /// alias, and given back as it goes; a later bind makes nothing.
+    /// alias, and given back as it goes; a later bind makes nothing. Of a slot read as storage
+    /// (`read`), the run of its `read_form`'s views where those are of another format, whatever its
+    /// count of levels. For `views` of 64 bits, the run that holds those
+    /// ([`word_run`](Self::word_run)), which texture slot `slot` asks of the texture it holds. A 4:4:4
+    /// texture held as its planes has one level, and its run is its planes'
+    /// ([`TextureInner::planes_run`]).
     ///
-    /// Err: [`Limit::LevelElements`] where no free run holds its levels, or it has 16, as many as
+    /// Err: [`Gap::StorageElement`] of `StorageElementCase::WholeWords` where it has no such views,
+    /// and of `StorageElementCase::LowerLevelWords` where the driver updates another level through them;
+    /// [`Limit::LevelElements`] where no free run holds its levels, or it has 16, as many as
     /// the longest run, whose last element stays null (`crate::arrays::STORAGE_NULL`);
     /// [`Error::Vulkan`] where a view cannot be made.
-    fn hold_levels(&self) -> Result<(), Error> {
-        self.level_run().map(drop)
+    fn hold_levels(&self, views: LevelViews, read: bool, slot: u32) -> Result<(), Error> {
+        match views {
+            LevelViews::Own => self.level_run(self.read_alias().filter(|_| read)).map(drop),
+            LevelViews::Words => {
+                let gap = StorageGap {
+                    pixel_format: self.object().descriptor.pixel_format,
+                    case: StorageElementCase::WholeWords,
+                    backing: self.backing(),
+                };
+                let held = self.word_run(Some(slot))?.map(drop);
+                held.ok_or_else(|| gap.refused(Some(slot)))
+            }
+        }
     }
 
     /// Whether a function lowered under `LoweringInputs::alias_handles` writes it through its
     /// resource ID: it is written through its storage alias and shaders reach it at an index. Its
     /// storage element, null until the first ask, then names the alias's view of its first level,
     /// for the texture's life. A padded plane's codes go through its own element
-    /// (`LoweringInputs::padded_handles`).
+    /// (`LoweringInputs::padded_handles`), and a texture held as its two planes, which no one
+    /// element stores, is written through a slot alone.
     ///
     /// Err: as [`hold_levels`](Self::hold_levels).
     fn stores_by_handle(&self) -> Result<bool, Error> {
@@ -13181,7 +13557,10 @@ pub(crate) trait TextureObject {
         let (Some(_), Some(at), None) = (inner.alias, inner.index, self.sampled_codes()) else {
             return Ok(false);
         };
-        let Some(run) = self.level_run()? else {
+        if inner.stored_plane().is_some() {
+            return Ok(false);
+        }
+        let Some(run) = self.level_run(None)? else {
             return Ok(false);
         };
         run.stored.ensure(|| {
@@ -13212,76 +13591,140 @@ pub(crate) trait TextureObject {
     /// through a handle at a level other than the constant 0 finds the run there. Any other
     /// texture's entry is 0, one level. Such a function reaches level 0 through the texture's own
     /// element, which so holds its view by then, a storage alias's too
-    /// ([`stores_by_handle`](Self::stores_by_handle)).
+    /// ([`stores_by_handle`](Self::stores_by_handle)). For `views` of 64 bits, the run that holds
+    /// those in their own table: a function that updates a `ulong` texel through a handle finds
+    /// every level there, the first too, and none of a texture without them.
     ///
     /// Err: as [`hold_levels`](Self::hold_levels).
-    fn name_levels(&self) -> Result<(), Error> {
-        if !self.stores_levels() {
-            return Ok(());
-        }
+    fn name_levels(&self, views: LevelViews) -> Result<(), Error> {
+        let run = match views {
+            LevelViews::Own if !self.stores_levels() => None,
+            LevelViews::Own => self.level_run(None)?,
+            LevelViews::Words => self.word_run(None)?,
+        };
         let inner = self.object();
-        let (Some(at), Some(run)) = (inner.index, self.level_run()?) else {
+        let (Some(at), Some(run)) = (inner.index, run) else {
             return Ok(());
         };
-        self.stores_by_handle()?;
+        if views == LevelViews::Own {
+            self.stores_by_handle()?;
+        }
         run.named.ensure(|| {
             // An entry written where there is no table would be lost.
-            index_tables::address(&inner.core, IndexTable::HandleLevels)?;
+            index_tables::address(&inner.core, views.table())?;
             // A run holds 15 levels at most.
             let entry = HandleLevels::of(run.first, run.levels as u8);
-            inner.core.arrays.name_levels(at, entry);
+            inner.core.arrays.name_levels(views.table(), at, entry);
             Ok::<_, Error>(())
         })?;
         Ok(())
     }
 
-    /// Its run of level elements ([`hold_levels`](Self::hold_levels)), `None` where it takes none.
+    /// Its run of level elements that holds the 64-bit view of each of its levels, taken once, where
+    /// its image lists that format ([`word_views`]) and shaders reach it at an index; `None` for any
+    /// other texture. Texture slot `slot` asks for it, or a function that takes it from an argument
+    /// buffer, `None`.
     ///
-    /// Err: as [`hold_levels`](Self::hold_levels).
-    fn level_run(&self) -> Result<Option<&LevelRun>, Error> {
+    /// Err: as [`hold_levels`](Self::hold_levels). A view that starts at a later level is refused where
+    /// the driver-bug row `DriverBug::WordAtomicLevels` applies, whatever the function does with the texture:
+    /// what it updates through an argument buffer the runtime cannot tell.
+    fn word_run(&self, slot: Option<u32>) -> Result<Option<&LevelRun>, Error> {
         let inner = self.object();
-        let levels = inner.descriptor.mipmap_level_count;
-        let aliased = inner.alias.is_some();
-        if (levels < 2 && !aliased) || inner.index.is_none() {
+        let held = inner.format == vk::Format::R32G32_UINT
+            && inner.descriptor.usage.contains(TextureUsage::SHADER_ATOMIC)
+            && (inner.image_of()).is_some_and(|image| image.view_formats.contains(&WORD_TEXELS))
+            && inner.storage_view().is_some();
+        if !held || inner.index.is_none() {
             return Ok(None);
         }
-        let run = inner.levels.ensure(|| {
-            if levels >= crate::floor::LEVEL_RUN {
-                return Err(Error::Limit(Limit::LevelElements {
-                    max: crate::floor::LEVEL_ELEMENTS,
-                }));
+        let [level, _] = self.base();
+        if level > 0
+            && inner
+                .core
+                .has_bug(crate::floor::DriverBug::WordAtomicLevels)
+        {
+            let gap = StorageGap {
+                pixel_format: inner.descriptor.pixel_format,
+                case: StorageElementCase::LowerLevelWords,
+                backing: self.backing(),
+            };
+            return Err(gap.refused(slot));
+        }
+        let run = inner.words.ensure(|| {
+            let levels = inner.descriptor.mipmap_level_count;
+            let views = inner.level_views((LevelViews::Words, None), 0..levels)?;
+            self.place_run(levels, None, views)
+        });
+        run.map(Some)
+    }
+
+    /// Places a run of level elements that holds `own`, the texture's own storage view of its first
+    /// level, where it is given, and then `views`, the run's own.
+    ///
+    /// Err: [`Limit::LevelElements`]; `views` are destroyed.
+    fn place_run(
+        &self,
+        levels: u32,
+        own: Option<vk::ImageView>,
+        views: Vec<vk::ImageView>,
+    ) -> Result<LevelRun, Error> {
+        let core = &self.object().core;
+        let held: Vec<_> = own.into_iter().chain(views.iter().copied()).collect();
+        // SAFETY: each view is live, of the device and of the texture's image, which is in the
+        // general layout whenever work uses its storage views, until the texture's drop gives
+        // back the run before its views, its own storage view among them.
+        let placed = match levels < crate::floor::LEVEL_RUN {
+            true => unsafe {
+                (core.arrays).place_levels(&core.device, &core.counters, levels, &held)
+            },
+            false => Err(Error::Limit(Limit::LevelElements {
+                max: crate::floor::LEVEL_ELEMENTS,
+            })),
+        };
+        match placed {
+            Ok(first) => Ok(LevelRun {
+                first,
+                levels,
+                views,
+                stored: Made::default(),
+                named: Made::default(),
+            }),
+            Err(error) => {
+                // SAFETY: nothing used the views.
+                unsafe { destroy_views(&core.device, views) };
+                Err(error)
             }
-            let own = inner.storage_view();
+        }
+    }
+
+    /// Its run of level elements ([`hold_levels`](Self::hold_levels)), or that of the views of
+    /// `read`, its `read_alias`, `None` where it takes none.
+    ///
+    /// Err: as [`hold_levels`](Self::hold_levels).
+    fn level_run(&self, read: Option<StorageAlias>) -> Result<Option<&LevelRun>, Error> {
+        let inner = self.object();
+        let levels = inner.descriptor.mipmap_level_count;
+        let form = read.or(inner.alias);
+        if (levels < 2 && form.is_none()) || inner.index.is_none() {
+            return Ok(None);
+        }
+        if inner.stored_plane().is_some() {
+            return inner.planes_run().map(Some);
+        }
+        let held = match read {
+            Some(_) => &inner.read_levels,
+            None => &inner.levels,
+        };
+        let run = held.ensure(|| {
+            let own = inner.storage_view().filter(|_| read.is_none());
             // A texture with a storage alias has a view of its own only where the alias's format is
             // its own (`Plan::padded_storage`), so a run holds views of one format.
-            debug_assert!(
-                own.is_none() || (inner.alias).is_none_or(|alias| alias.format == inner.format)
-            );
-            let views = match own.is_some() || aliased {
-                true => inner.level_views(own.map_or(0, |_| 1)..levels)?,
+            debug_assert!(own.is_none() || form.is_none_or(|form| form.format == inner.format));
+            let views = match own.is_some() || form.is_some() {
+                true => inner.level_views((LevelViews::Own, form), own.map_or(0, |_| 1)..levels)?,
                 false => Vec::new(),
             };
-            let held: Vec<_> = own.into_iter().chain(views.iter().copied()).collect();
-            let core = &inner.core;
-            // SAFETY: each view is live, of the device and of the texture's image, which is in the
-            // general layout whenever work uses its storage views, until the texture's drop gives
-            // back the run before its views, its own storage view among them.
-            let placed =
-                unsafe { (core.arrays).place_levels(&core.device, &core.counters, levels, &held) };
-            match placed {
-                Ok(first) => Ok(LevelRun {
-                    first,
-                    levels,
-                    views,
-                    stored: Made::default(),
-                    named: Made::default(),
-                }),
-                Err(error) => {
-                    // SAFETY: nothing used the views.
-                    unsafe { destroy_views(&core.device, views) };
-                    Err(error)
-                }
-            }
+            self.place_run(levels, own, views)
         });
         run.map(Some)
     }
@@ -13946,7 +14389,8 @@ impl Buffer {
     /// store kernel (`metal2vulkan::pipeline::OwnKernel::YCbCrStore`), each texel's codes by
     /// Metal's rule, through each plane's storage view: such a texture's planes are made for
     /// shader writes, and are never attachments. An explicit render target uses the counted copy
-    /// for a plane whose linear tiling lacks storage. For unknown usage, where a plane's
+    /// for a plane whose linear tiling lacks storage, as a texture of `ShaderWrite` usage does
+    /// whose planes a function writes. For unknown usage, where a plane's
     /// linear tiling lacks storage that its optimal tiling has, the planes are made
     /// without storage, as those of a texture that never renders are, so they lie in place for its
     /// reads where that tiling takes them, and a pass into it is refused
@@ -13961,8 +14405,11 @@ impl Buffer {
     /// whose usage has no `RenderTarget`, into `RGB10_420_2P`, into a converted 4:2:0 one of
     /// an odd width or height or into a converted one whose planes take no store is
     /// [`Gap::YCbCrPlanes`] at the pass's start. A shader's write through a slot leaves the texels
-    /// of a 4:2:0 one as they are, as Metal's does. The texture has no storage element: a write of
-    /// a 4:4:4 one, whose texels Metal writes, an `access::read_write` slot, and a write declared by
+    /// of a 4:2:0 one as they are, as Metal's does, and stores the codes of a 4:4:4 one's texel, or
+    /// a view's, into both planes
+    /// (`metal::format::plane_store_choice`), as a pass's store works them. The texture has no
+    /// storage element: a write of a 4:4:4 one of unknown usage whose planes' linear tiling lacks storage, a write by a function the
+    /// consumer compiled, an `access::read_write` slot, and a write declared by
     /// [`use_resource`](crate::ComputeCommandEncoder::use_resource), is [`Gap::StorageElement`].
     ///
     /// Of `RGB10A8_2P_XR10` (a `b3a8` surface's), a format with a second plane of its own
@@ -14050,11 +14497,16 @@ impl Buffer {
         // An explicit render target needs the store. Ask for storage on both planes and
         // let Unplaced::Copy give a plane an optimal image and copy its writes back where
         // the linear image lacks storage. Keep unknown usage directly readable in place.
-        let unstored = renders
-            && layout.is_some()
-            && d.usage == TextureUsage::UNKNOWN
+        // So does a function's write at a slot, which stores into both planes of a 4:4:4 one and
+        // leaves a 4:2:0 one's as they are (`TextureObject::discards_writes`).
+        let alias = planes_alias(pf, (range, matrix), luma)
+            .filter(|_| usage_taken(&d).contains(TextureUsage::SHADER_WRITE));
+        let lost = d.usage == TextureUsage::UNKNOWN
+            && ((renders && layout.is_some()) || alias.is_some())
             && !linear_stores(device.core(), [luma, chroma]);
+        let unstored = renders && layout.is_some() && lost;
         let renders = renders && !unstored;
+        let alias = alias.filter(|_| !lost);
         if d.swizzle != TextureSwizzleChannels::DEFAULT {
             return planes_gap(YCbCrPlanesGap::Swizzle);
         }
@@ -14077,10 +14529,14 @@ impl Buffer {
             range,
             matrix,
         });
-        let plane_usage = match (renders, converted) {
+        let rendered = match (renders, converted) {
             (true, Some(_)) => TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
             (true, None) => TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
             (false, _) => TextureUsage::SHADER_READ,
+        };
+        let plane_usage = match alias {
+            Some(_) => rendered | TextureUsage::SHADER_WRITE,
+            None => rendered,
         };
         let chroma = TextureDescriptor {
             pixel_format: chroma,
@@ -14105,6 +14561,7 @@ impl Buffer {
         let answered = Answered {
             descriptor: d,
             word: Some(word.0),
+            alias,
             planes: Box::new(Planes {
                 plane: chroma.inner,
                 element: None,
@@ -14202,6 +14659,7 @@ impl Buffer {
         let answered = Answered {
             descriptor: *d,
             word: None,
+            alias: None,
             planes: Box::new(Planes {
                 plane: alpha.inner,
                 element,
@@ -14795,6 +15253,7 @@ impl Device {
             format: form.format,
             storage_reads: form.reads,
             alias: None,
+            read_form: None,
             views_usage: None,
             attachment_word: None,
             unit: Some(CopyUnit {
@@ -14821,6 +15280,8 @@ impl Device {
             attachments: AttachmentViews::default(),
             shadow: None,
             levels: Made::default(),
+            words: Made::default(),
+            read_levels: Made::default(),
             two_plane: false,
             clear_converted,
             plain: false,
@@ -14979,7 +15440,7 @@ impl Device {
         &self,
         d: &TextureDescriptor,
     ) -> Result<crate::surface::PlanePlan, Error> {
-        let plan = self.prepare(d)?.1.unextended();
+        let plan = self.prepare_over(d)?.1.unextended();
         if plan.attachment_word.is_some() {
             return Err(Error::Unsupported(Gap::TextureFormat {
                 pixel_format: d.pixel_format,
@@ -15022,13 +15483,17 @@ impl Device {
     ) -> Result<Texture, Error> {
         let core = self.core();
         let d = *descriptor;
-        let (shape, plan, usage) = self.prepare(&d)?;
+        let (shape, plan, usage) = self.prepare_over(&d)?;
         // With no index, a plane shaders reach is reached through its views alone.
         if index.is_some() && !reached(d.pixel_format, usage) {
             return Err(Error::Refused(Refusal::TextureIndex { index }));
         }
         // The plane's image is made by the surface's rule ([`Device::plane_plan`]).
-        let plan = plan.unextended();
+        let mut plan = plan.unextended();
+        plan.read_form = plan.read_form.filter(|form| {
+            [plan.format, made.format].contains(&form.format)
+                || made.view_formats.contains(&form.format)
+        });
         let missing = plan.linear_usage() & !made.usage;
         if !missing.is_empty() {
             return Err(Error::Unsupported(Gap::SurfaceUsage {
@@ -15146,6 +15611,7 @@ impl Device {
             format: plan.format,
             storage_reads: plan.storage_reads,
             alias: plan.alias,
+            read_form: plan.read_form,
             views_usage,
             attachment_word: None,
             unit: plan.unit,
@@ -15163,6 +15629,8 @@ impl Device {
             attachments: AttachmentViews::default(),
             shadow,
             levels: Made::default(),
+            words: Made::default(),
+            read_levels: Made::default(),
             two_plane: false,
             clear_converted,
             plain: false,
@@ -15237,6 +15705,10 @@ impl Texture {
 #[cfg(test)]
 #[path = "tests/over_listed.rs"]
 mod listed_tests;
+
+#[cfg(test)]
+#[path = "tests/word_views.rs"]
+mod word_view_tests;
 
 #[cfg(test)]
 #[path = "tests/sampled_view.rs"]

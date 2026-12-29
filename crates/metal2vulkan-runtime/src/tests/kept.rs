@@ -288,6 +288,84 @@ fn a_set_of_numbers_answers_as_the_standard_library_s() {
     }
 }
 
+/// A set past the bound is freed at its clear, and the next recording's takes the places that one
+/// needed as it passes the bound, once: up to the bound it grows as ever, so a small recording
+/// behind a large one takes no more than it needs, and so does the one after a recording that passed
+/// the bound by little.
+#[test]
+fn a_set_past_the_bound_takes_the_last_one_s_room_at_once() {
+    use crate::kept::Numbers;
+    let bound = u64::try_from(KEPT_BOUND).expect("a small bound");
+    let mut set = Numbers::default();
+    // The set's room after each number that changed it, for a recording of `count` numbers.
+    let mut recording = |count: u64| {
+        let mut rooms = Vec::new();
+        for number in 1..=count {
+            assert!(set.insert(number), "{number}: once");
+            if rooms.last() != Some(&set.capacity()) {
+                rooms.push(set.capacity());
+            }
+        }
+        assert!((1..=count).all(|number| set.contains(number)), "each held");
+        set.clear();
+        assert!((1..=count).all(|number| !set.contains(number)), "none held");
+        rooms
+    };
+    assert_eq!(recording(1000), [16, 32, 64, 128, 256, 512, 1024]);
+    assert_eq!(recording(1000), [16, 32, 64, 128, 1024], "at once");
+    assert_eq!(recording(bound), [16, 32, 64, 128], "a small one's own");
+    assert_eq!(
+        recording(bound + 1),
+        [128, 1024],
+        "the last past the bound's"
+    );
+    assert_eq!(recording(1000), [16, 32, 64, 128, 256, 512, 1024]);
+    assert_eq!(
+        recording(5000).last(),
+        Some(&8192),
+        "past the last one's room"
+    );
+}
+
+/// A recording of a thousand objects keeps each for no more than a few instructions past what one
+/// of a hundred spends on it: the list of the hundred kept its room from the recording before, and
+/// the thousand's set takes the room of the one before it at once. Counted, and held, in an
+/// optimised build where the kernel offers the counter (`crate::tests::budget`).
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+#[test]
+fn a_recording_keeps_a_thousand_objects_within_the_instruction_budget() {
+    const HOST: &str = "the host";
+    let Some(mut counter) = crate::tests::budget::counter(HOST) else {
+        return;
+    };
+    let each = [100, 1000].map(|count| {
+        let objects: Vec<_> = (0..count)
+            .map(|_| Arc::new(Noted(KeptBy::default())))
+            .collect();
+        let mut kept = Kept::default();
+        let mut least = u64::MAX;
+        for _ in 0..16 {
+            let ((), counted) = (counter.measure(|| {
+                for object in &objects {
+                    kept.hold(object);
+                }
+            }))
+            .expect("a count");
+            assert_eq!(kept.len(), count);
+            kept.clear();
+            least = least.min(counted / count as u64);
+        }
+        least
+    });
+    println!(
+        "{HOST}: user-space instructions a recording keeps an object new to it: {} of 100 objects, \
+         {} of 1000 (the bar 112)",
+        each[0], each[1]
+    );
+    crate::tests::budget::measured(HOST);
+    assert!(each[1] <= 112, "{} instructions an object", each[1]);
+}
+
 /// The address hasher (`kept::AddressHasher`) spreads integer keys over a set's buckets, which
 /// a hash's low bits pick: 256 block numbers from 1 land in at least 128 of the 256 buckets of a
 /// set of that many. A hasher that took each integer byte by byte leaves the
@@ -359,6 +437,104 @@ fn the_spans_written_are_all_held_within_the_bound() {
                     assert!(!held.meets(gap), "{gap:?}");
                     assert_eq!(held.meets(last), wrote, "{last:?}");
                 }
+            }
+        }
+    }
+}
+
+/// A short write nested in a long one must not hide its end from a lookup in the sorted part.
+/// A later write and a joined list are searched too, even before they have been sorted.
+#[test]
+fn nested_writes_and_unsorted_additions_meet_the_same_bytes_as_their_union() {
+    use crate::memory::BlockId;
+    use crate::over::{Span, Written, FEW};
+    let span = |block, start, end| Span {
+        block: BlockId(block),
+        start,
+        end,
+    };
+    let mut written = Written::default();
+    written.insert(span(1, 10, 100));
+    written.insert(span(1, 20, 30));
+    for i in (0..FEW as u64).rev() {
+        written.insert(span(2, 4 * i, 4 * i + 1));
+    }
+    written.insert(span(1, 5, 7));
+    let mut later = Written::default();
+    later.insert(span(1, 110, 130));
+    written.extend(&later);
+    assert!(written.meets(span(1, 99, 100)));
+    assert!(written.meets(span(1, 4, 6)));
+    assert!(written.meets(span(1, 129, 131)));
+    assert!(!written.meets(span(1, 7, 10)));
+    assert!(!written.meets(span(1, 100, 110)));
+    assert!(!written.meets(span(2, 1, 4)));
+    assert!(!written.meets(span(3, 10, 100)));
+}
+
+/// Spans that overlap, nest, touch or hold no byte: the list that joins them answers what a plain
+/// list of every one written answers, while it is short, at its bound, just sorted and long after,
+/// and joined onto an empty list, a short one, one at its bound and a sorted one. An empty list
+/// takes the sorted spans as such.
+#[test]
+fn every_span_meets_the_joined_writes_as_it_meets_each_of_them() {
+    use crate::memory::BlockId;
+    use crate::over::{Span, Written, FEW};
+    let mut state = 11u64;
+    let mut below = |most: u64| {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        (state >> 33) % most
+    };
+    // Short spans over many bytes, which seldom overlap, and long ones over few, which join to one.
+    for (bytes, longest) in [(40_000, 4), (40_000, 60), (900, 40), (12, 5)] {
+        let mut span = || {
+            let start = below(bytes);
+            Span {
+                block: BlockId(1 + below(3)),
+                start,
+                end: start + below(longest + 1),
+            }
+        };
+        // A list and every span written to it, until `done` of the list as it was and as it is.
+        let mut wrote = |done: &dyn Fn(usize, &Written) -> bool| {
+            let (mut written, mut every) = (Written::default(), Vec::new());
+            loop {
+                let (was, new) = (written.len(), span());
+                written.insert(new);
+                every.push(new);
+                if done(was, &written) {
+                    return (written, every);
+                }
+            }
+        };
+        let sorted = |written: &Written| written.unsorted() < written.len();
+        let lists = [
+            wrote(&|_, written| written.len() == FEW / 2),
+            wrote(&|_, written| written.len() == FEW),
+            wrote(&|was, written| was == FEW && sorted(written)),
+            wrote(&|_, written| sorted(written) && written.unsorted() > FEW / 4),
+        ];
+        let mut held: Vec<(Written, Vec<Span>)> = Vec::new();
+        for (written, every) in &lists {
+            let mut onto_empty = Written::default();
+            onto_empty.extend(written);
+            assert_eq!(
+                (onto_empty.len(), onto_empty.unsorted()),
+                (written.len(), written.unsorted())
+            );
+            held.push((onto_empty, every.clone()));
+            for (onto, before) in &lists {
+                let mut joined = Written::default();
+                joined.extend(onto);
+                joined.extend(written);
+                held.push((joined, [&before[..], every].concat()));
+            }
+        }
+        for (written, every) in lists.iter().chain(&held) {
+            for _ in 0..400 {
+                let asked = span();
+                let any = every.iter().any(|wrote| wrote.meets(asked));
+                assert_eq!(written.meets(asked), any, "{asked:?}");
             }
         }
     }

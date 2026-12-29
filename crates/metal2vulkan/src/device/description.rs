@@ -83,6 +83,23 @@ pub struct DeviceDescription {
     /// [`DeviceProfile::pulls_vertex_attributes`]: crate::device::DeviceProfile::pulls_vertex_attributes
     #[cfg_attr(feature = "serde", serde(default))]
     pub pull_vertex_attributes: bool,
+    /// The driver's compiler takes the largest number an integer can be too low, for a product by
+    /// a constant that wraps, and drops a mask, a comparison, a minimum or a maximum by it: the
+    /// shader answers wrong. No Vulkan query says so, so it is false until a consumer that knows its
+    /// driver to have the fault sets it, as [`DeviceDescription::quantize_to_f16_unusable`] is. A
+    /// module compiled for the device then computes such products, where that decides something
+    /// wrongly, to the same bits in a form the compiler finds no bound of. It is part of the profile's fingerprint where it is true alone.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub integer_bounds_misread: bool,
+    /// The driver's compiler reads a `bool` that a loop carries wrong in some shaders: its old value
+    /// where the loop has set a new one, or the new one where the old is meant. No Vulkan query says
+    /// so, so [`DeviceDescription::query`] and [`DeviceDescription::from_khronos_json`] leave it
+    /// false, and a consumer that knows its driver to have the fault sets it (the runtime does by
+    /// its driver-bug table). Every module then keeps each `bool` that a loop carries as a 32-bit
+    /// number, which costs well under 1 % of a shader's instructions on the driver the runtime knows
+    /// to have the fault. It is part of the profile's fingerprint where it is true alone.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loop_bools_misread: bool,
 }
 
 /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
@@ -131,6 +148,8 @@ impl DeviceDescription {
             quantize_to_f16_unusable: false,
             counter_sums_unusable: false,
             pull_vertex_attributes: false,
+            integer_bounds_misread: false,
+            loop_bools_misread: false,
         }
     }
 

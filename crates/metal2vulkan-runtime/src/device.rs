@@ -314,6 +314,9 @@ pub(crate) struct Core {
     /// The completion side's threads beside its two, each until one after it starts or the teardown
     /// joins it ([`stand_by`]).
     standbys: Mutex<Vec<Runner>>,
+    /// The threads that took the submit thread's place, each until one after it starts or the
+    /// teardown joins it ([`take_over`]).
+    successors: Mutex<Vec<Runner>>,
     pub(crate) counters: Counters,
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
@@ -1123,6 +1126,7 @@ impl Device {
             lazily_allocated,
             unified_memory,
             standbys: Mutex::new(Vec::new()),
+            successors: Mutex::new(Vec::new()),
             render_area_granularity,
             counters,
             ticks,
@@ -2003,6 +2007,26 @@ pub(crate) fn stand_by(core: &Arc<Core>) {
     }
 }
 
+/// Starts a thread that takes the place of the submit thread, which the calling thread is, and joins
+/// those of its like that have ended. False where the system starts none.
+pub(crate) fn take_over(core: &Arc<Core>) -> bool {
+    let Ok(runner) = spawn("m2v-submit", core, Role::Submit, submit::run) else {
+        return false;
+    };
+    let ended: Vec<Runner> = {
+        let mut successors = lock(&core.successors);
+        let ended = successors.extract_if(.., |kept| kept.handle.is_finished());
+        let ended = ended.collect();
+        successors.push(runner);
+        ended
+    };
+    for kept in ended {
+        // A thread that panicked has ended all the same.
+        let _ = kept.handle.join();
+    }
+    true
+}
+
 /// Starts a runtime thread that serves `core` in `role`. One that runs the consumer's handlers or
 /// listeners has [`COMPILE_STACK`], as a handler may make a pipeline state, and on macOS the
 /// user-initiated class (`user_initiated`): a commit and the handlers that follow it wait for it.
@@ -2124,7 +2148,8 @@ fn halt(
     let mut left = Threads::default();
     // Submission stops: what is ready goes, and what is held ends.
     core.work.stop();
-    let submitted = finish(submit, core, deadline, &mut left.submit);
+    let submitted = finish(submit, core, deadline, &mut left.submit)
+        && finish_each(&core.successors, core, deadline);
     let mut idle = submitted;
     core.pool.stop();
     idle &= finish(blocks, core, deadline, &mut left.blocks);
@@ -2143,7 +2168,7 @@ fn halt(
     // The one of the completion side's threads that ends last, whichever it is, ends the others.
     idle &= finish(complete, core, deadline, &mut left.complete);
     idle &= finish(host, core, deadline, &mut left.host);
-    idle &= finish_standbys(core, deadline);
+    idle &= finish_each(&core.standbys, core, deadline);
     core.reaper.stop();
     core.cache_thread.stop(deadline);
     idle &= finish(reaper, core, deadline, &mut left.reaper);
@@ -2187,12 +2212,13 @@ fn finish(
     true
 }
 
-/// [`finish`] of every standby started ([`stand_by`]), those another starts before it ends among them:
-/// one not joined stays in the core's list.
-fn finish_standbys(core: &Arc<Core>, deadline: Option<Instant>) -> bool {
+/// [`finish`] of every thread of `list`, the standbys ([`stand_by`]) or those that took the submit
+/// thread's place ([`take_over`]), those another starts before it ends among them: one not joined
+/// stays in the list.
+fn finish_each(list: &Mutex<Vec<Runner>>, core: &Arc<Core>, deadline: Option<Instant>) -> bool {
     let mut kept = Vec::new();
     loop {
-        let Some(runner) = lock(&core.standbys).pop() else {
+        let Some(runner) = lock(list).pop() else {
             break;
         };
         let mut left = None;
@@ -2200,7 +2226,7 @@ fn finish_standbys(core: &Arc<Core>, deadline: Option<Instant>) -> bool {
         kept.extend(left);
     }
     let all = kept.is_empty();
-    lock(&core.standbys).extend(kept);
+    lock(list).extend(kept);
     all
 }
 
@@ -2218,21 +2244,26 @@ fn join(core: &Arc<Core>, threads: Threads) {
         reaper,
         cache,
     } = threads;
-    for runner in [submit, blocks, complete, host, reaper, cache] {
+    let mut own = None;
+    finish(submit, core, None, &mut own);
+    finish_each(&core.successors, core, None);
+    for runner in [own, blocks, complete, host, reaper, cache] {
         let mut own = None;
         finish(runner, core, None, &mut own);
         if let Some(own) = own {
             core.instance.teardowns().hand(own);
         }
     }
-    finish_standbys(core, None);
+    finish_each(&core.standbys, core, None);
 }
 
 /// The description of `raw` the translator is made of, with what device creation enables of
-/// `capabilities`: its Vulkan queries, and of the driver-bug rows the two the translator works
-/// around ([`DriverBug::QuantizeToF16`], [`DriverBug::CounterSums`]); no other driver or GPU identity, and no fact measured on
-/// one, applies. `Device::from_queries` makes the translator of it: a buffer argument is the
-/// guest's address of the buffer, a push field, and a texture or a sampler its resource ID.
+/// `capabilities`: its Vulkan queries, and of the driver-bug rows the four the translator works
+/// around ([`DriverBug::QuantizeToF16`], [`DriverBug::CounterSums`],
+/// [`DriverBug::IntegerBounds`], [`DriverBug::LoopBools`]); no other driver or GPU identity, and no
+/// fact measured on one, applies. `Device::from_queries` makes the translator of it: a buffer
+/// argument is the guest's address of the buffer, a push field, and a texture or a sampler its
+/// resource ID.
 ///
 /// # Safety
 ///
@@ -2252,6 +2283,10 @@ unsafe fn description(
                 (capabilities.driver_bugs).contains(&DriverBug::QuantizeToF16);
             description.counter_sums_unusable =
                 (capabilities.driver_bugs).contains(&DriverBug::CounterSums);
+            description.integer_bounds_misread =
+                (capabilities.driver_bugs).contains(&DriverBug::IntegerBounds);
+            description.loop_bools_misread =
+                (capabilities.driver_bugs).contains(&DriverBug::LoopBools);
             description
         })
         .map_err(Error::translation)
@@ -2961,6 +2996,7 @@ impl Drop for Core {
         // SAFETY: the device is idle; nothing reads the ring.
         let ring_blocks = unsafe { self.ring.destroy(&self.device) };
         let mut owned: Vec<_> = self.arrays.tables.take().collect();
+        let tables = owned.len();
         owned.extend(self.zero_source.take());
         // SAFETY: the device is idle, and nothing made from it is left but these objects.
         let owned = unsafe {
@@ -2981,7 +3017,7 @@ impl Drop for Core {
             self.device.destroy_device(None);
             owned
         };
-        // The ring's, the zero source's and the swizzle table's gauges fall last, once the `VkDevice` is destroyed:
+        // The ring's, the zero source's and the tables' gauges fall last, once the `VkDevice` is destroyed:
         // where the block-maker thread made them, every gauge reads zero only when the teardown
         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
         // wait for that before it exits.
@@ -2989,5 +3025,6 @@ impl Drop for Core {
             self.counters.fall(Gauge::Blocks);
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
+        self.counters.fall_by(Gauge::IndexTables, tables as u64);
     }
 }

@@ -379,9 +379,9 @@ pub struct IndirectRenderCommand {
 /// The patches of a command's patch draw: the counts Metal's calls take as arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandPatches {
-    /// The call's first argument, the control points per patch, which is the pipeline state's own
-    /// count, as [`RenderCommandEncoder::draw_patches`](crate::RenderCommandEncoder::draw_patches)
-    /// has it.
+    /// The call's first argument, the control points per patch, which a function that states no
+    /// count of them reads, as
+    /// [`RenderCommandEncoder::draw_patches`](crate::RenderCommandEncoder::draw_patches) has it.
     pub number_of_patch_control_points: u32,
     /// `patchStart`.
     pub patch_start: u32,
@@ -470,9 +470,9 @@ impl IndirectRenderCommand {
     /// the call, of a buffer made without `inheritPipelineState`. The buffer keeps the state until
     /// the command is given another or the CPU resets it, and a command buffer that executes the
     /// command keeps it until it completes. Metal draws with the state a command has when the GPU
-    /// reaches it, so the state of a command that a command buffer not yet committed executes or
-    /// copies does not change (the runtime README's known gaps). A reset or a draw a function or a
-    /// blit encodes leaves the command its state.
+    /// reaches it, so the state of a command that a command buffer that may run after the call
+    /// executes or copies does not change (the runtime README's known gaps). A reset or a draw a
+    /// function or a blit encodes leaves the command its state.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's state;
     /// [`Refusal::InheritedPipelineState`] for a buffer whose commands inherit the encoder's;
@@ -644,7 +644,7 @@ impl IndirectRenderCommand {
     /// `maxObjectThreadgroupMemoryBindCount` or 31; [`Refusal::CommandKind`] for a command of a
     /// buffer of other draws; [`Gap::IndirectCommandBuffers`] of
     /// [`IndirectCommandsKind::StateAfterExecution`] for another length than the index has while a
-    /// command buffer not yet committed executes or copies the command.
+    /// command buffer that may run after the call executes or copies the command.
     pub fn set_object_threadgroup_memory_length(
         &self,
         length: u32,
@@ -666,8 +666,8 @@ impl IndirectRenderCommand {
     ///
     /// Err: [`Refusal::CommandKind`] for a command of a buffer of other draws;
     /// [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::StateAfterExecution`] for other
-    /// sizes of threadgroup than the command has while a command buffer not yet committed executes
-    /// or copies it.
+    /// sizes of threadgroup than the command has while a command buffer that may run after the call
+    /// executes or copies it.
     pub fn draw_mesh_threadgroups(
         &self,
         threadgroups_per_grid: [u32; 3],
@@ -725,7 +725,8 @@ impl IndirectRenderCommand {
     /// buffer of mesh draws alone, and plain Metal on any.
     ///
     /// Err: [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::StateAfterExecution`] for a
-    /// command without one while a command buffer not yet committed executes or copies it.
+    /// command without one while a command buffer that may run after the call executes or copies
+    /// it.
     pub fn set_barrier(&self) -> Result<(), Error> {
         self.barrier(true)
     }
@@ -754,8 +755,8 @@ impl IndirectRenderCommand {
     ///
     /// Err: [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::StateAfterExecution`] for
     /// another primitive type than the command draws (triangles, until a call names another) while
-    /// a command buffer not yet committed executes or copies it; [`Refusal::CommandKind`] for a
-    /// command of a buffer of mesh draws.
+    /// a command buffer that may run after the call executes or copies it; [`Refusal::CommandKind`]
+    /// for a command of a buffer of mesh draws.
     pub fn draw_primitives(
         &self,
         primitive_type: PrimitiveType,
@@ -919,7 +920,8 @@ impl IndirectRenderCommand {
         let factors_at = factors_at.to_le_bytes();
         let patch_indices = patch_indices.to_le_bytes();
         // Metal's call states no factor scale.
-        let unscaled = 1f32.to_le_bytes();
+        let points = patches.number_of_patch_control_points.clamp(1, 32);
+        let unscaled = IndirectDrawLayout::patch_word(1.0, points).to_le_bytes();
         let draw = words([
             patches.patch_count,
             patches.instance_count,

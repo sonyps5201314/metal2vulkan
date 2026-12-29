@@ -517,14 +517,15 @@ pub enum Refusal {
     /// ([`BlitCommandEncoder::copy_indirect_command_buffer`](crate::BlitCommandEncoder::copy_indirect_command_buffer))
     /// whose commands hold different numbers of buffer slots (`maxVertexBufferBindCount`,
     /// `maxFragmentBufferBindCount`, `maxKernelBufferBindCount`, `maxObjectBufferBindCount` or
-    /// `maxMeshBufferBindCount`), or, of draws, of which
-    /// one's alone hold a stride for each (`supportDynamicAttributeStride`).
+    /// `maxMeshBufferBindCount`), of dispatches different numbers of threadgroup memory indices
+    /// (`maxKernelThreadgroupMemoryBindCount`, 31 at most), or, of draws, of which one's alone
+    /// hold a stride for each (`supportDynamicAttributeStride`).
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: a copy between buffers of different
     /// descriptors writes garbled commands, and Metal's validation does not stop it).
     CommandSlots {
         /// The source's vertex and fragment buffer slots a command, its kernel buffer slots and
-        /// 0, or its object and mesh buffer slots together and its fragment buffer slots.
+        /// its threadgroup memory indices, or its object and mesh buffer slots together and its fragment buffer slots.
         source: [u32; 2],
         /// The destination's.
         destination: [u32; 2],
@@ -1113,9 +1114,10 @@ pub enum Refusal {
     },
     /// [`Texture::new_texture_view`](crate::Texture::new_texture_view) of a pixel format Metal does
     /// not view the texture as: with `PixelFormatView` usage, any but its own, its sRGB sibling, a
-    /// combined depth and stencil format's stencil and the uncompressed colour formats of the same
-    /// bytes a texel (`metal2vulkan::metal::format::views_with_usage`); without it, also those
-    /// colour formats but one held in the image's own Vulkan format, its component mapping alone
+    /// combined depth and stencil format's stencil, the uncompressed colour formats of the same
+    /// bytes a texel and the signed or unsigned form of a BC4, BC5 or BC6H one
+    /// (`metal2vulkan::metal::format::views_with_usage`); without it, also those
+    /// formats but one held in the image's own Vulkan format, its component mapping alone
     /// another, which Metal's validation stops and the runtime makes, as plain Metal makes it.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1, probe `texture_view_rules.m` in the
@@ -1483,28 +1485,6 @@ pub enum Refusal {
         /// That buffer's length.
         len: u64,
     },
-    /// A copy within one buffer whose source and destination ranges share bytes. Two buffers
-    /// whose ranges share bytes (placed over each other in a heap, or in one block) are aliases,
-    /// and copy as memmove does
-    /// ([`BlitCommandEncoder::copy_from_buffer_to_buffer`](crate::BlitCommandEncoder::copy_from_buffer_to_buffer)).
-    ///
-    /// Basis: metal-documented (Apple's page for `copy(from:sourceOffset:to:destinationOffset:size:)`:
-    /// "You can pass the same buffer to the sourceBuffer and destinationBuffer parameters if size
-    /// is less than the distance between sourceOffset and destinationOffset". The bytes plain
-    /// Metal leaves differ by device: it runs the copy, its API validation on, and on an Apple M3
-    /// Max, macOS 27.0.1, arm64 and x86_64 under Rosetta, and on a Radeon Pro 5300M, macOS 26.7.1,
-    /// every overlap equals memmove's, forward and backward, Shared and Private, 64 bytes to 16 MiB
-    /// in five runs each; on that Mac's UHD Graphics 630 a forward overlap, destination above
-    /// source, of 64 KiB and up differs from memmove's in each of five runs, at the same first byte
-    /// and in the same count of bytes, while the smaller and the backward ones equal it).
-    BufferCopyOverlap {
-        /// The offset in the source.
-        source_offset: u64,
-        /// The offset in the destination.
-        destination_offset: u64,
-        /// The bytes copied.
-        size: u64,
-    },
     /// A render pass attachment
     /// ([`CommandBuffer::render_command_encoder`](crate::CommandBuffer::render_command_encoder))
     /// whose texture was made without `RenderTarget` usage, where its image has no usage a pass
@@ -1512,8 +1492,9 @@ pub enum Refusal {
     /// image can be rendered into as it is: a colour texture of one sample, 2D, a 2D array, a cube
     /// or a cube array, whose format the device renders and its image holds as itself, which has
     /// the attachment usage for the passes that resolve into it
-    /// ([`RenderPassKind::ResolveUsage`]). Another would need more memory on some devices, and is
-    /// refused with the first cause that holds.
+    /// ([`RenderPassKind::ResolveUsage`]), or whose image holds the word the device renders it
+    /// through (`metal2vulkan::metal::format::WordAttachment`). Another would need more memory on
+    /// some devices, and is refused with the first cause that holds.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: plain Metal clears, loads, draws into
     /// and stores such a texture as one of the usage; Metal's validation stops the descriptor:
@@ -1916,12 +1897,13 @@ pub enum Gap {
     /// texture whose image the device's blits do not filter, and whose levels the runtime's own
     /// draw does not make: the format query lacks blits from or to the image's format, or its
     /// linear filtering, or the texture is a view in another format than its image's, whose blit
-    /// would filter the image's, or a render target's that renders through its word
-    /// (`metal::format::WordAttachment`), and its image takes no colour attachment (a 3D texture's
-    /// made without `PixelFormatView` or `RenderTarget` usage) or no read, or it is a cube,
-    /// swizzled or a target made without `ShaderRead` on a device whose set 1 has no fetch tail,
-    /// or a full one; or the image holds the pixel format through a conversion (an extended-range
-    /// format but the `_sRGB` ones of one plane, or a YCbCr format) or beside a second plane. Also
+    /// would filter the image's, or renders through its word (`metal::format::WordAttachment`),
+    /// and its image takes no colour attachment (a 3D texture of a format the device renders, made
+    /// without `PixelFormatView` or `RenderTarget` usage; an `R8Unorm_sRGB` view whose word its
+    /// image does not list) or no read, or it is a cube, swizzled or a target made without
+    /// `ShaderRead` on a device whose set 1 has no fetch tail, or a full one; or the image holds
+    /// the pixel format through a conversion (an extended-range format but the `_sRGB` ones of one
+    /// plane, or a YCbCr format) or beside a second plane. Also
     /// [`Buffer::new_tiled_texture`](crate::Buffer::new_tiled_texture) of more than one level,
     /// whose levels past the first are made by the same blits, of such an image or of a format
     /// other than an integer one and `RGB9E5Float` that `generate_mipmaps` refuses
@@ -1934,6 +1916,14 @@ pub enum Gap {
     MipmapFilter {
         /// The texture's pixel format.
         pixel_format: PixelFormat,
+        /// Its usage, as its descriptor gives it.
+        usage: TextureUsage,
+        /// Its type.
+        texture_type: TextureType,
+        /// The width, height and depth of its first level, in texels.
+        size: [u32; 3],
+        /// Its levels.
+        levels: u32,
     },
     /// [`Texture::replace_region`](crate::Texture::replace_region),
     /// [`Texture::get_bytes`](crate::Texture::get_bytes) or a blit copy between a buffer and a
@@ -2083,15 +2073,20 @@ pub enum Gap {
     /// variant, and is not refused there. Not read without a format: the
     /// storage element's format lacks `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`, which
     /// a device without `shaderStorageImageReadWithoutFormat` answers per format (`BGRA8Unorm`,
-    /// `BGR10A2Unorm` and `RG11B10Float` among others on ANV before Gfx12.5): such a read is
-    /// outside Vulkan's valid usage (`VUID-vkCmdDispatch-OpTypeImage-07028`), and those formats
-    /// are outside Metal's read-write tiers, whose reads Metal's documentation defines. A texture
+    /// `BGR10A2Unorm` and `RG11B10Float` among others on ANV before Gfx12.5), and the state has no
+    /// variant that declares a format there: its function is one the consumer compiled, SPIR-V
+    /// names no format for the texture's and it has no storage alias (`B5G6R5Unorm`), or it is a
+    /// view of an image that does not list the alias. Such a read is outside Vulkan's valid usage
+    /// (`VUID-vkCmdDispatch-OpTypeImage-07028`), and those formats are outside Metal's read-write
+    /// tiers, whose reads Metal's documentation defines. A texture
     /// buffer has a storage element wherever shaders write it, and its answers are its format's
     /// buffer features, of which Vulkan requires neither bit, whatever the device's features and
     /// the format: not written without a format where they lack
     /// `VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT`
     /// (`VUID-vkCmdDispatch-OpTypeImage-07029`), not read without one where they lack the read bit
-    /// (`-07030`). The UHD Graphics 630's
+    /// (`-07030`). A slot whose `ulong` texels a texture atomic updates asks the 64-bit views of an
+    /// `RG32Uint` texture made for atomics (`StorageElementCase::WholeWords`), and no driver-bug row
+    /// that leaves such a view's level out (`StorageElementCase::LowerLevelWords`). The UHD Graphics 630's
     /// Windows driver (101.2145) answers neither bit for any format, so there a texture buffer a
     /// function writes, or reads through `access::read_write`, is refused, `R32Uint` included, but
     /// at a slot a texture atomic updates. With no slot: a dispatch whose kernel, or a draw whose
@@ -2330,9 +2325,11 @@ impl TextureBytesCause {
 pub enum IndirectCommandsKind {
     /// An execution of render commands of which a function may have chosen the pipeline states
     /// (`render_command::set_render_pipeline_state`, or `render_command::copy_command` of commands of
-    /// several), in a pass that does not go on in another rendering, for the reason given
-    /// ([`KeptWhole::AttachmentRead`], [`KeptWhole::Planes`]): the commands are drawn once the CPU
-    /// read which state each has, in a rendering of their own.
+    /// several), or of which it may have encoded or copied an indexed strip
+    /// (`render_command::draw_indexed_primitives`), in a pass that does not go on in another
+    /// rendering, for the reason given ([`KeptWhole::AttachmentRead`]): the
+    /// commands are drawn once the CPU read which state and which index buffer each has, in a
+    /// rendering of their own.
     ChosenStates(KeptWhole),
     /// Any indirect command buffer, on a device with neither form of executions: without
     /// `VK_EXT_device_generated_commands` and `VK_KHR_maintenance5` with their features, and
@@ -2370,22 +2367,19 @@ pub enum IndirectCommandsKind {
     /// its indices in another block, a barrier or none again (`setBarrier`,
     /// `clearBarrier`), a dispatch's kernel state, threadgroup size, threadgroup memory length,
     /// imageblock size or stride of a kernel buffer (`MTLIndirectComputeCommand`), or any of them
-    /// by a blit's copy over it, while a command buffer not yet committed executes or copies it; or
-    /// by a function what it may give a command that none before it could, a primitive type or a
-    /// threadgroup size among it, while such a command buffer, or one of another queue not yet
-    /// complete, does: the execution was recorded with what the command had when it was encoded,
-    /// where Metal draws with what it has when the GPU reaches it. An execution of dispatches over
-    /// a range with a command that held none is recorded at the commit, and its commands take any
+    /// by a blit's copy over it, while a command buffer that may run after it executes or copies it;
+    /// or by a function what it may give a command that none before it could, a primitive type or a
+    /// threadgroup size among it, while such a command buffer does. One may that is not yet
+    /// committed, or that still waits, itself or behind another in its queue, for an event's value
+    /// that neither the host has set nor a command buffer that can run signals, or for one enqueued
+    /// and not yet committed. The execution was recorded with what the command had when it was
+    /// encoded, where Metal draws with what it has when the GPU reaches it. An execution of
+    /// dispatches over a range with a command that held none is recorded at the commit, and until
+    /// then its commands take any
     /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)).
-    /// The same set again is no change, and once every such command buffer is committed the command takes any.
+    /// The same set again is no change, and once every such command buffer can run the command takes
+    /// any, however far the GPU is.
     StateAfterExecution,
-    /// An execution of render commands a function may have copied
-    /// (`render_command::copy_command`), or their copy out
-    /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)),
-    /// where one of the commands it may have copied draws an indexed strip: no record holds where its
-    /// indices lie, and which command the function copied only the GPU reads. The commands it may
-    /// copy are those of the buffers its encoder declares.
-    ///
     /// An execution of dispatches a kernel may have copied
     /// (`compute_command::copy_command`), or their copy out
     /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)),
@@ -2427,18 +2421,11 @@ pub enum IndirectCommandsKind {
     /// `maxComputeWorkGroupCount`: its counts lie in its record, which one `vkCmdDispatchIndirect`
     /// reads, where a direct dispatch past the limit is cut into several.
     DispatchCounts,
-    /// What a kernel encodes of a dispatch (`compute_command`) that the pipeline which runs it is
-    /// made for, where the runtime does not know it as the execution is encoded: a threadgroup size
-    /// the kernel finds as it runs, not one it names as a constant, for a state whose kernel
-    /// observes its threadgroups; and such a threadgroup memory length, or the index of one
-    /// (`set_threadgroup_memory_length`), for a kernel that takes any, and for the commands copied
-    /// out
-    /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)).
-    ///
-    /// Of a mesh draw a function encodes (`render_command::draw_mesh_threadgroups`), a threadgroup
-    /// size it finds as it runs, on a device whose mesh stages run fewer threads than Metal's
-    /// largest threadgroup, and such a length of the object threadgroup memory its state takes
-    /// (`set_object_threadgroup_memory_length`).
+    /// What a function encodes of a mesh draw (`render_command::draw_mesh_threadgroups`) that the
+    /// pipeline which runs it is made for, where only the command's record says it: a threadgroup
+    /// size it finds as it runs, not one it names as a constant, on a device whose mesh stages run
+    /// fewer threads than Metal's largest threadgroup, and such a length of the object threadgroup
+    /// memory its state takes (`set_object_threadgroup_memory_length`). A dispatch of either runs.
     EncodedSizes,
     /// A dispatch of a kernel that encodes or copies dispatches, or a dispatch or draw of a function
     /// that encodes mesh draws, draws of another primitive type than triangles, or a render command's
@@ -2668,12 +2655,9 @@ pub enum DrawKind {
     /// ([`RenderCommandEncoder::set_viewport`](crate::RenderCommandEncoder::set_viewport)): one of
     /// a negative width or past the bounds a draw records a viewport within, or one of a depth
     /// range past `[0, 1]` where the draw's pass has a depth attachment or its fragment function
-    /// may read `[[position]]`'s z or w. No twin draws it for a vertex function that writes
-    /// `[[viewport_array_index]]` where one of the viewports set has a depth range past `[0, 1]` and
-    /// another a different range, or where they need different maps (they differ in direction, or
-    /// one lies past the bounds), for a vertex function the consumer compiled, for a mesh draw, or, under the `Clamp`
-    /// depth clip mode, for a depth range all of which lies past `[0, 1]` where the fragment
-    /// function may read `[[position]]`'s z or w.
+    /// may read `[[position]]`'s z or w. No twin draws it for a vertex function the consumer
+    /// compiled, for a mesh draw, or, under the `Clamp` depth clip mode, for a depth range all of
+    /// which lies past `[0, 1]` where the fragment function may read `[[position]]`'s z or w.
     Viewport,
     /// A pipeline state whose colour, depth or stencil formats are not its pass's attachments',
     /// or whose `rasterSampleCount` is not their sample count: Metal's validation stops such
@@ -2762,8 +2746,9 @@ pub enum AttachmentUsageCause {
     /// it.
     Samples,
     /// A colour texture whose image has no attachment usage or holds another format than its own:
-    /// one of a type but 2D, a 2D array, a cube or a cube array, a format the device does not
-    /// render, or an image over a buffer whose linear tiling does not render it.
+    /// one of a type but 2D, a 2D array, a cube or a cube array, a format the device renders
+    /// neither as itself nor through its word, or an image over a buffer whose linear tiling does
+    /// not render it, one of a format the device renders through its word among them.
     Image,
 }
 
@@ -3216,13 +3201,23 @@ pub enum StorageElementCase {
     WriteWithoutFormat,
     /// A texture whose storage element's format lacks
     /// `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`, which a function reads as storage
-    /// without a format (`access::read_write`).
+    /// (`access::read_write`) with no variant that declares a format there.
     ReadWithoutFormat,
     /// A texture written through a view of its format's storage alias, by a function that converts
     /// no write through a resource ID: one the consumer compiled. Or a padded 10-bit plane
     /// (`R10Unorm_X6`, `RG10Unorm_X12`) on a device that does not write its unsigned format
-    /// without a format, which a slot alone reaches.
+    /// without a format, or a 4:4:4 two-plane YCbCr texture held as its planes
+    /// ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)), either of which a slot
+    /// alone reaches.
     SlotAlias,
+    /// A texture at a slot whose `ulong` texels a texture atomic updates, made with `ShaderAtomic`
+    /// usage, whose image has no 64-bit view: an `RG32Uint` view of a texture of another format, or
+    /// a texture of a format that holds no `ulong` texel.
+    WholeWords,
+    /// A texture view of a level other than its image's first, whose `ulong` texels a texture atomic
+    /// updates, or may through an argument buffer, on a driver whose 64-bit image atomics leave the
+    /// view's level out ([`DriverBug::WordAtomicLevels`](crate::floor::DriverBug::WordAtomicLevels)).
+    LowerLevelWords,
 }
 
 /// What holds a texture's texels ([`Gap::StorageElement`]). Metal's counterpart is what the
@@ -3453,7 +3448,7 @@ pub enum Limit {
         /// The level elements of the device, which every such texture's levels share.
         max: u32,
     },
-    /// A copy between two buffers over the same memory whose ranges meet
+    /// A copy within one buffer, or between two over the same memory, whose ranges meet
     /// ([`BlitCommandEncoder::copy_from_buffer_to_buffer`](crate::BlitCommandEncoder::copy_from_buffer_to_buffer)),
     /// or of an indirect command buffer's commands onto commands of its own
     /// ([`BlitCommandEncoder::copy_indirect_command_buffer`](crate::BlitCommandEncoder::copy_indirect_command_buffer)),
@@ -4170,9 +4165,9 @@ impl fmt::Display for Refusal {
                 destination: [into_vertex, into_fragment],
             } => write!(
                 f,
-                "commands of {vertex} vertex and {fragment} fragment buffer slots are copied over \
-                 commands of {into_vertex} and {into_fragment}, or over ones that hold strides where \
-                 they do not"
+                "commands of {vertex} vertex and {fragment} fragment buffer slots (of dispatches, \
+                 kernel buffer slots and threadgroup memory indices) are copied over commands of \
+                 {into_vertex} and {into_fragment}, or over ones that hold strides where they do not"
             ),
             Refusal::InheritedPipelineState => f.write_str(
                 "a pipeline state is set on a command of an indirect command buffer whose \
@@ -4571,14 +4566,6 @@ impl fmt::Display for Refusal {
                 f,
                 "a copy of {size} bytes at {offset} leaves a buffer of {len} bytes"
             ),
-            Refusal::BufferCopyOverlap {
-                source_offset,
-                destination_offset,
-                size,
-            } => write!(
-                f,
-                "a copy of {size} bytes from {source_offset} to {destination_offset} reads bytes it writes"
-            ),
             Refusal::AttachmentUsage {
                 pixel_format,
                 cause,
@@ -4748,9 +4735,17 @@ impl fmt::Display for Gap {
                 f,
                 "a {pixel_format:?} texture held as its planes: its {cause:?} is not built"
             ),
-            Gap::MipmapFilter { pixel_format } => write!(
+            Gap::MipmapFilter {
+                pixel_format,
+                usage,
+                texture_type,
+                size: [width, height, depth],
+                levels,
+            } => write!(
                 f,
-                "mipmaps of a {pixel_format:?} texture, whose image this device's blits do not filter"
+                "mipmaps of a {pixel_format:?} texture, whose image this device's blits do not \
+                 filter ({texture_type:?}, {width}x{height}x{depth}, {levels} levels, usage {:#x})",
+                usage.as_raw()
             ),
             Gap::TextureBytes {
                 pixel_format,
@@ -4792,6 +4787,21 @@ impl fmt::Display for Gap {
                 "an OpenCL-mode kernel's texture slot {slot} bound to a 1D texture, which Apple's \
                  OpenCL never binds, is not built"
             ),
+            Gap::StorageElement {
+                slot,
+                case: StorageElementCase::LowerLevelWords,
+                ..
+            } => {
+                f.write_str("the update of a texture view's `ulong` texels by a texture atomic")?;
+                if let Some(slot) = slot {
+                    write!(f, " at texture slot {slot}")?;
+                }
+                f.write_str(
+                    " is not built where the view starts at a level other than its texture's \
+                     first: this driver updates the first level in its place \
+                     (DriverBug::WordAtomicLevels)",
+                )
+            }
             Gap::StorageElement {
                 slot: Some(slot),
                 pixel_format,

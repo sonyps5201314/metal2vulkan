@@ -38,6 +38,7 @@ mod changed_between;
 mod choice;
 mod chosen_handles;
 mod chosen_states;
+mod chosen_strips;
 mod chroma_makes;
 mod chroma_pairs;
 mod chroma_time;
@@ -96,10 +97,13 @@ mod early_stages;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod encoded_ahead;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod enqueued_orders;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod event_values;
 mod execution_width;
 mod export;
 pub(crate) mod exported_overs;
+mod extended_borders;
 mod extended_contents;
 mod extended_range;
 mod failed_draws;
@@ -204,6 +208,7 @@ mod make_parts;
 mod maker_yield;
 mod managed;
 mod managed_settle;
+mod many_states;
 mod memory;
 mod memory_after_reads;
 mod memoryless;
@@ -417,6 +422,8 @@ mod wide_lines;
 mod widened_shifts;
 mod word_sums;
 mod word_targets;
+mod word_texels;
+mod words_beside_texels;
 mod write_after_read;
 mod xr_source_color;
 mod xr_srgb_filter;

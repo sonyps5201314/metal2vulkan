@@ -16,7 +16,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Index;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The slots of [`Gauges::threads`]: as many as a device runs threads while no handler stays, its
 /// reaper, cache, block-maker, submit, completion and host threads.
@@ -819,6 +819,9 @@ struct Atomics {
     gauges: Kinds<GAUGES>,
     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
     threads: [AtomicU64; THREADS],
+    /// The ids of the running threads that found every slot of `threads` held as they started
+    /// ([`Counters::thread_started`]).
+    slotless: Mutex<Vec<u64>>,
     /// Each [`Stage`]'s histogram, at its index.
     stages: [[AtomicU64; STAGE_BUCKETS]; 4],
     handler_steps_nanos: [AtomicU64; HANDLER_STEPS],
@@ -1989,19 +1992,23 @@ impl Counters {
     }
 
     /// Holds a slot of [`Gauges::threads`] for the calling thread, a thread the runtime started,
-    /// until the guard drops as it ends.
+    /// until the guard drops as it ends. One that finds none free takes that of the next thread to
+    /// end, so the threads that stay are the ones listed.
     pub(crate) fn thread_started(&self) -> ThreadSlot {
         let id = os_thread_id();
-        self.slot_of(0, id);
+        let mut slotless = self.slotless();
+        if !self.slot_of(0, id) {
+            slotless.push(id);
+        }
+        drop(slotless);
         ThreadSlot {
             counters: self.clone(),
             id,
         }
     }
 
-    /// Whether the thread `id` holds a slot of [`Gauges::threads`].
-    pub(crate) fn has_slot(&self, id: u64) -> bool {
-        (self.atomics.threads.iter()).any(|slot| slot.load(Relaxed) == id)
+    fn slotless(&self) -> MutexGuard<'_, Vec<u64>> {
+        (self.atomics.slotless.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gives the first slot of [`Gauges::threads`] that holds `from`, 0 for a free one, to the thread
@@ -3855,11 +3862,17 @@ counted! {
     indirect_state_runs: u64 = IndirectStateRuns,
     /// The times a command buffer waits for its own part so far, for the CPU to read which pipeline
     /// states a function gave the draws it executes next
-    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)):
-    /// one for all executions with no write of their commands in between, and none for commands whose
-    /// states the CPU set. Metal counts none.
+    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)),
+    /// or where the indices of the indexed strips lie that one encoded or copied, or which states a
+    /// kernel gave the dispatches, where the program asked many for their ID, or which threadgroup
+    /// sizes and threadgroup memory lengths a kernel gave them that it found as it ran:
+    /// one for all executions with no write of their commands in between, one for each of commands of
+    /// such sizes while a texture over a buffer in an image of its own, or a heap placement whose bytes
+    /// another shares, lives on the device, and none for commands whose states the CPU set. Metal
+    /// counts none.
     indirect_state_trips: u64 = IndirectStateTrips,
-    /// Those of dispatches whose range held a command with no dispatch yet, left to be recorded as
+    /// Those of dispatches whose range held a command with no dispatch yet, or one a kernel may have
+    /// given its pipeline state, or a size it found as it ran, left to be recorded as
     /// their command buffer commits, or ahead of a copy over their commands, with what each command
     /// holds then: each in a `VkCommandBuffer` of its own. Metal counts none.
     indirect_deferred_executions: u64 = IndirectDeferredExecutions,
@@ -4188,7 +4201,8 @@ pub struct LenMakes {
     pub bytes: u64,
 }
 
-/// A thread's slot in [`Gauges::threads`], where it holds one, given back as it drops.
+/// A thread's slot in [`Gauges::threads`], where it holds one, which goes as it drops to a thread
+/// that runs without one.
 pub(crate) struct ThreadSlot {
     counters: Counters,
     id: u64,
@@ -4196,7 +4210,16 @@ pub(crate) struct ThreadSlot {
 
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        self.counters.slot_of(self.id, 0);
+        let mut slotless = self.counters.slotless();
+        match slotless.iter().position(|&other| other == self.id) {
+            Some(at) => {
+                slotless.swap_remove(at);
+            }
+            None => {
+                let next = slotless.pop().unwrap_or(0);
+                self.counters.slot_of(self.id, next);
+            }
+        }
     }
 }
 
@@ -4232,8 +4255,9 @@ counted! {
     Gauges, Gauge, GAUGES;
 
     /// The OS id of each thread the device runs (its reaper, cache, block-maker, submit, completion
-    /// and host threads, and as many of the threads started for handlers that stay as there are
-    /// slots left, one without a slot taking that of the next to end), in no order, 0 in a slot no
+    /// and host threads, and as many of the threads started for handlers that stay, or in the submit
+    /// thread's place, as there are slots left, one without a slot taking that of the next to end),
+    /// in no order, 0 in a slot no
     /// thread holds; all 0 on an OS whose thread ids the runtime does not read. The harness tells
     /// the runtime's own threads from the driver's by them.
     threads: [u64; THREADS],
@@ -4260,6 +4284,11 @@ counted! {
     /// is released and its work retired: at most 4,096 of textures of 9 to 15 levels, and 32,760 of
     /// textures of two ([`Limit::LevelElements`](crate::Limit::LevelElements)).
     level_elements: u64 = LevelElements,
+    /// The device's tables by the index of a resource ID, 256 KiB each: the texture buffers'
+    /// swizzles, the textures' levels and the `RG32Uint` textures' 64-bit views, each made at the
+    /// first launch of a function that looks one up, or with the first texture buffer read through a
+    /// swizzle, and living as long as the device. No Metal counterpart.
+    index_tables: u64 = IndexTables,
     /// `VkPipeline`s.
     pipelines: u64 = Pipelines,
     /// Compiled kernels: each the translation of one compute pipeline content (its descriptor's
@@ -4713,6 +4742,16 @@ counted! {
     /// crate alone: while any lives, a draw or dispatch of a stage that reaches a `float`
     /// colour texture through a handle runs such a content (`Kinds::maps`).
     () => CodedTextures,
+    /// The textures and views of `RGB10A8_2P_XR10` held in two planes that shaders may read through
+    /// an index of their own, read inside the crate alone: they, [`CodedTextures`](Self::CodedTextures)
+    /// and [`XrSrgbTextures`](Self::XrSrgbTextures) are those past whose edge the device blends a
+    /// border in as a code.
+    () => ExtendedPlaneTextures,
+    /// The sampler states with an address mode that reads the border, read inside the crate alone:
+    /// while one lives beside a texture of the three kinds above, a draw or dispatch of a stage
+    /// that may sample through a handle's sampler (`PipelineInterface::handle_samplers`) runs the
+    /// content lowered under `LoweringInputs::extended_borders`.
+    () => BorderSamplers,
     /// The textures over Managed buffers' device copies in images of their own, live or
     /// released with a copy back owed (`crate::over::ManagedOvers`'s entries), read inside the
     /// crate alone: while there are none, a draw that reaches a Managed buffer looks at no

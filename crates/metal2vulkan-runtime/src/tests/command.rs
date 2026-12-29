@@ -367,6 +367,17 @@ pub(crate) mod on_device {
         }
     }
 
+    /// Sets the flag as it drops. A `thread::scope` whose threads run until a flag is set makes one
+    /// before it checks anything: a check that fails there then ends them and the test, where the
+    /// scope would wait for them without end.
+    pub(crate) struct Ends<'a>(pub(crate) &'a AtomicBool);
+
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// `n` of the device's events (`crate::memory::Pool::event`), as `n` command buffers committed
     /// count them: the idle rule's count (`crate::memory::IDLE_EVENTS`).
     pub(crate) fn pass_events(device: &Device, n: u64) {
@@ -7532,6 +7543,73 @@ pub(crate) mod on_device {
             finished(name, &x);
             println!("{name}: a listener's round poked no submit pass, X held");
             drop((first, x, busy, event, held, target, arena, device));
+        });
+    }
+
+    /// A commit wakes the submit thread where it sleeps, and makes no call for one that is awake
+    /// (`Work::wake`): it takes the command buffer all the same.
+    #[test]
+    fn every_device_wakes_the_submit_thread_for_a_commit_only_where_it_sleeps() {
+        each_device(|name, _, device| {
+            let queue = queue(&device);
+            let work = &device.core().work;
+            let commit = || {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                (command_buffer.record_for_test(&[], |_, _| {})).expect("its commands");
+                let before = work.wakes.load(Ordering::SeqCst);
+                command_buffer.commit().expect("a commit");
+                (command_buffer, work.wakes.load(Ordering::SeqCst) - before)
+            };
+            work.pause();
+            let resume = Resume(work);
+            let (first, asleep) = commit();
+            drop(resume);
+            finished(name, &first);
+            let (parker, go) = park_submits(&device);
+            let (second, awake) = commit();
+            drop(go);
+            for command_buffer in [&parker, &second] {
+                finished(name, command_buffer);
+            }
+            assert_eq!(
+                (asleep, awake),
+                (1, 0),
+                "{name}: the wakes of a commit that meets the thread asleep, and awake"
+            );
+            drop((first, parker, second, queue, device));
+        });
+    }
+
+    /// Commits that come at every moment of the submit thread's way to sleep are each taken: a wake
+    /// spared for a thread about to sleep would leave its command buffer for good.
+    #[test]
+    fn every_device_takes_each_commit_made_as_the_submit_thread_goes_to_sleep() {
+        const TURNS: u32 = 2_000;
+        each_device(|name, _, device| {
+            thread::scope(|threads| {
+                for nth in 0..2 {
+                    let queue = queue(&device);
+                    threads.spawn(move || {
+                        for turn in 0..TURNS {
+                            let command_buffer = queue.command_buffer().expect("a command buffer");
+                            command_buffer.commit().expect("a commit");
+                            // No sleep between them, which the thread's own would be over by.
+                            let began = Instant::now();
+                            while command_buffer.status() != CommandBufferStatus::Completed
+                                && began.elapsed() < Duration::from_millis(1)
+                            {
+                                thread::yield_now();
+                            }
+                            finished(name, &command_buffer);
+                            for _ in 0..(turn * (nth + 1)) % 509 {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    });
+                }
+            });
+            println!("{name}: {TURNS} commits on each of two threads, each taken");
+            drop(device);
         });
     }
 

@@ -433,6 +433,107 @@ const ROWS: &[Row] = rows! {
         versions: 0..,
         repro: "crates/metal2vulkan-devtools/examples/counter_sum_repro.rs",
     },
+    // Mesa's Intel (ANV) and Radeon (RADV) drivers: their common compiler takes the largest number an
+    // integer can be too low (`nir_unsigned_upper_bound`) and drops the masks, comparisons, minima
+    // and maxima that decides (`nir_opt_uub`). The bound of a product by a constant is the largest
+    // multiple of the constant below 2^32, though the product wraps. Measured on an Iris Xe of RPL-P
+    // at 26.2.6, where a hash table of a kernel's own is read and written past its end. RADV at 26.2.6
+    // drops the same masks and comparisons in the code it makes, read and not run; a Radeon 780M at
+    // 26.3.2 is right. By the source both drivers call the pass from 26.2.0 on, and the fault is
+    // reported and mended upstream, in 26.2.7 and 26.3.1: nothing is left to file. Where the low bound
+    // decides something wrongly the translator computes such a product in a form the compiler finds no
+    // bound of (`DeviceDescription::integer_bounds_misread`). The bound of a 16 or 8-bit number shifted
+    // right with its sign, mended one release later on the first branch, is no part of the row: the
+    // translator's modules compute those numbers in 32 bits.
+    DriverBug {
+        bug: DriverBug::IntegerBounds,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0x0680_2000..0x0680_2007,
+        repro: "crates/metal2vulkan-devtools/examples/integer_bounds_repro/main.rs",
+        report: "https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16740",
+        dies: "each_row_applies_to_its_own_driver_alone",
+    },
+    DriverBug {
+        bug: DriverBug::IntegerBounds,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0x0680_3000..0x0680_3001,
+        repro: "crates/metal2vulkan-devtools/examples/integer_bounds_repro/main.rs",
+        report: "https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16740",
+        dies: "each_row_applies_to_its_own_driver_alone",
+    },
+    DriverBug {
+        bug: DriverBug::IntegerBounds,
+        driver: vk::DriverId::MESA_RADV,
+        versions: 0x0680_2000..0x0680_2007,
+        repro: "crates/metal2vulkan-devtools/examples/integer_bounds_repro/main.rs",
+        report: "https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16740",
+        dies: "each_row_applies_to_its_own_driver_alone",
+    },
+    DriverBug {
+        bug: DriverBug::IntegerBounds,
+        driver: vk::DriverId::MESA_RADV,
+        versions: 0x0680_3000..0x0680_3001,
+        repro: "crates/metal2vulkan-devtools/examples/integer_bounds_repro/main.rs",
+        report: "https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16740",
+        dies: "each_row_applies_to_its_own_driver_alone",
+    },
+    // RADV: a storage buffer and a linear image over one memory, both only read. Where one draw
+    // reads words of the buffer and another fetches texels of the image from the same cache line,
+    // with no barrier from shader reads to shader reads between them, 8-byte parts of the line come
+    // out exchanged, in the words or in the texels. Vulkan asks for no dependency between two reads,
+    // and a buffer and a linear image in the general layout "interpret the contents of the memory in
+    // consistent ways" (vkspec 1.4.366, Memory Aliasing). Of the repro's 2,560 pairs each at Mesa
+    // 26.3.2, a Radeon RX 550 got 2,409 to 2,523 wrong where fragments read both, texels first, and
+    // up to 320 where vertices read the texels; a Radeon 780M 106 to 147 of those of vertices, in
+    // either order, and as many with the rendering ended between the draws; an RX 7900 XTX up to 36
+    // of those. None was wrong with the barrier, nor on lavapipe. That a cache holds the line in the
+    // order of the one that fetched it is inferred; no line of the driver's source was found that
+    // says so, and no other card was run. No fixed driver is known, so the range is open. There a
+    // draw that reads such bytes the other way first takes the barrier (`crate::beside`).
+    DriverBug {
+        bug: DriverBug::WordsBesideTexels,
+        driver: vk::DriverId::MESA_RADV,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/words_beside_texels_repro/main.rs",
+    },
+    // Mesa's Intel driver (ANV): a chip before Xe2 has no 64-bit atomic of a typed surface, so the
+    // driver turns each into one of plain memory at an address the shader computes
+    // (`brw_nir_lower_texel_address`): from the image's address, its pitches, the texel's place and
+    // the view's first layer. The view's level is not among them, so an update through a view of a
+    // later level reaches the first level's texel at the same place, and the later level keeps what it
+    // held. Measured on an Iris Xe of RPL-P at 26.2.6 by the repro: a view of level 0 of a later layer
+    // is right, each view of level 1 wrong; reads and writes that are no atomic keep the level. By the
+    // source 26.3.3 does the same. No other form of the update reaches the texel: an image atomic names
+    // no level of its own, and Vulkan gives no address of an optimal image's texel. So the texture is
+    // refused where a function would update it so.
+    DriverBug {
+        bug: DriverBug::WordAtomicLevels,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/word_atomic_level_repro.rs",
+    },
+    // Mesa's Intel driver (ANV): its compiler reads a `bool` that a loop carries wrong in two ways,
+    // each on every run. In `brw_opt_cse_defs` a comparison that writes only the flag register is
+    // dropped as a repeat of the last one, and whether the register it compares was written between
+    // is not looked at: a flag used as a condition, worked out anew and used again goes by its old
+    // value the second time (found by others,
+    // https://gitlab.freedesktop.org/mesa/mesa/-/issues/17463). In `brw_from_nir.cpp` the `not` of
+    // an `and`, `or` or `xor` (`nir_op_inot`) reads the inner instruction's sources again at the
+    // place of the `not`: of `c = !a && b; b = a && b; a = !c` the second reads the new `b`.
+    // Measured on an Iris Xe of RPL-P at 26.2.6, each of the repro's two shaders: 4 of 32 words.
+    // The range by reading the source alone: the second stands in 19.1.0, 20.0, 22.0, 23.0, 24.0.9,
+    // 24.2.8, 25.0.7, 26.2.6, 26.3.2 and `main` of 2026-12-28 and not in 19.0.0; the first from
+    // 24.2 on. No fixed driver exists. There every `bool` a loop carries is a 32-bit number
+    // (`DeviceDescription::loop_bools_misread`), which no comparison repeats and no `not` reads
+    // again. By that compiler it takes 0.2 % more instructions, where a Radeon's throughput falls
+    // by 4 to 5 % by RADV's own estimate, so the form is this row's alone.
+    DriverBug {
+        bug: DriverBug::LoopBools,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0x04c0_1000..,
+        repro: "crates/metal2vulkan-devtools/examples/loop_bools_repro/main.rs",
+        report: "https://gitlab.freedesktop.org/mesa/mesa/-/issues/17463",
+    },
 };
 
 /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's

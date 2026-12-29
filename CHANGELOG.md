@@ -18,10 +18,12 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
   including with blending. Textures of those formats remain unsupported.
 - **Runtime** (`metal2vulkan-runtime`): the Metal API on Vulkan. Devices, command queues and
   buffers, the encoders, buffers, textures, heaps, pipeline states, events and indirect command
-  buffers run on a Vulkan device through `ash`. A heap texture's first layout transition waits for
-  earlier draws that read overlapping bytes, even within a render pass. Consecutive render passes reading a mipmapped
-  attachment through a shadow can keep unchanged levels across views of part or all of the mip
-  chain. A draw may read one level or slice of a colour image that its pass renders at several, as
+  buffers run on a Vulkan device through `ash`. Textures over buffers check large sets of prior
+  writes by binary search in the ranges already sorted during recording. A heap texture's first
+  layout transition waits for earlier draws that read overlapping bytes, even within a render pass.
+  Consecutive render passes reading a mipmapped attachment through a shadow can keep unchanged
+  levels across views of part or all of the mip chain. A draw may read one level or slice of a
+  colour image that its pass renders at several, as
   a layered attachment or as separate ones; without the attachment feedback loop, through a view
   of one level and slice. A fragment function's `[[color(n)]]` input reads the layer it renders in
   a pass that renders several layers of a 2D array texture. A texture view can be one slice of a
@@ -30,6 +32,9 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
   render target can store through a copy when a plane's linear tiling lacks storage. A texture of
   `RGB10_420_2P` over `x420` or `xf20` supports reads, samples and gathers of its 10-bit codes.
   Render passes into it are refused.
+  `atomic_min` and `atomic_max` of a `ulong` texture run on a device with
+  `shaderImageInt64Atomics`, and those of a texture buffer at a slot on one with
+  `shaderBufferInt64Atomics`; a texture buffer in an argument buffer refuses them.
   Where `floor::Capabilities::raster_order` holds (or coherent tile-image reads hold), a colour
   input attachment sees writes by earlier primitives of the same draw at the fragment's pixel.
   With that ordering, 32-bit float targets (`R32Float`, `RG32Float`, `RGBA32Float`) that lack
