@@ -1326,7 +1326,8 @@ pub(crate) mod on_device {
 
     /// An encoder opens with the room the push bytes and the vertex buffers of a whole one's draws
     /// took before it, in its own command buffer and in one made after that one retired, so its
-    /// first draw allocates neither.
+    /// first draw allocates neither. A device whose profile pulls every attribute
+    /// (`DeviceProfile::pulls_vertex_attributes`: one without unified memory) lists no vertex buffer.
     #[test]
     fn every_device_opens_an_encoder_with_the_room_of_an_earlier_one_s_draws() {
         let library = functions();
@@ -1341,6 +1342,7 @@ pub(crate) mod on_device {
                 TextureUsage::RENDER_TARGET,
             );
             let queue = device.new_command_queue(1).expect("a queue");
+            let pulls = device.core().translator.profile().pulls_vertex_attributes();
             let mut first = None;
             for of in 0..3 {
                 let command_buffer = queue.command_buffer().expect("a command buffer");
@@ -1352,8 +1354,9 @@ pub(crate) mod on_device {
                     ok(resources.bind(&mut encoder));
                     ok(resources.draw(&mut encoder, 0));
                     let drawn = encoder.draw_room_for_test();
+                    let [buffers, push] = drawn;
                     assert!(
-                        drawn.iter().all(|&room| room > 0),
+                        push > 0 && (buffers > 0) != pulls,
                         "{name}: a draw with push bytes and vertex buffers: {drawn:?}"
                     );
                     let first = *first.get_or_insert(drawn);

@@ -7,6 +7,11 @@
 //! and compares every texel, the bytes the copies left and how many renderings the command buffer
 //! recorded: one where the copies' order does not matter, and more where it does, each with the
 //! texels and bytes the encoded order gives.
+//!
+//! What a draw reads of a vertex buffer is known by its vertices only where fixed-function vertex
+//! input fetches them. A device whose profile pulls every attribute
+//! (`DeviceProfile::pulls_vertex_attributes`: one without unified memory, and the two-copy view)
+//! counts the buffer whole, so there a copy into other bytes of it keeps its place too.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
@@ -213,6 +218,12 @@ mod on_device {
         }
     }
 
+    /// Whether the device's draws pull their vertex attributes, so that a vertex buffer a draw read
+    /// counts whole (the module's docs).
+    fn pulls(device: &Device) -> bool {
+        device.core().translator.profile().pulls_vertex_attributes()
+    }
+
     /// Draws the cell whose vertices lie at `at` of `buffer`.
     fn draw_from(encoder: &mut RenderCommandEncoder, buffer: &Buffer, at: u64) {
         (encoder.set_vertex_buffer(Some(buffer), 0, 0)).expect("the vertices");
@@ -312,7 +323,8 @@ mod on_device {
     /// Render encoders of one draw each, before each a copy of the draw's vertices from a Shared
     /// buffer: into a buffer of its own, Private or Managed, and into a range of its own of one
     /// buffer, Shared, Private or Managed. Every copy goes ahead and the encoders share one
-    /// rendering; each cell is the one its draw's vertices give.
+    /// rendering, but for the one buffer's where the draws pull, whose copies each keep their place;
+    /// each cell is the one its draw's vertices give.
     #[test]
     fn every_device_joins_renderings_across_copies_no_earlier_draw_meets() {
         each_device_in_both_forms(|name, _, device| {
@@ -344,16 +356,22 @@ mod on_device {
                     scene.update(&cb, cell, &buffer, at);
                     scene.draw(&cb, cell == 0, &buffer, at);
                 }
-                scene.holds(case, &cb, 1, |cell| (cell < DRAWS).then_some(cell));
+                let renderings = match pulls(&device) && case.starts_with("one ") {
+                    true => DRAWS as usize,
+                    false => 1,
+                };
+                let drawn = |cell| (cell < DRAWS).then_some(cell);
+                scene.holds(case, &cb, renderings, drawn);
                 drop(cb);
             }
         });
     }
 
     /// More draws than a segment's list of ranges holds ([`RANGES`](crate::joined::RANGES)), each
-    /// of a range of one buffer that touches no other: one rendering still, every cell drawn; and
-    /// the draws' encoders of two draws each, whose buffers count whole: the copies into buffers of
-    /// their own go ahead, and one into the buffer the draws read stays, with its rendering.
+    /// of a range of one buffer that touches no other: one rendering still, or one a draw where the
+    /// draws pull, every cell drawn; and the draws' encoders of two draws each, whose buffers count
+    /// whole: the copies into buffers of their own go ahead, and one into the buffer the draws read
+    /// stays, with its rendering.
     #[test]
     fn every_device_keeps_the_ranges_a_segment_reaches_within_their_bound() {
         each_device(|name, _, device| {
@@ -364,7 +382,11 @@ mod on_device {
                 scene.update(&cb, cell, &ring, u64::from(cell) * APART);
                 scene.draw(&cb, cell == 0, &ring, u64::from(cell) * APART);
             }
-            scene.holds("a range a draw", &cb, 1, Some);
+            let renderings = match pulls(&device) {
+                true => CELLS as usize,
+                false => 1,
+            };
+            scene.holds("a range a draw", &cb, renderings, Some);
             let cb = scene.command_buffer();
             for pair in 0..8 {
                 let buffer = private(&device, 2 * APART);
@@ -1183,12 +1205,18 @@ mod on_device {
         });
     }
 
-    /// The renderings joined and the copies that went ahead are counted.
+    /// The renderings joined and the copies that went ahead are counted: into ranges of one buffer,
+    /// or, where the draws pull, into a buffer for each.
     #[test]
     fn every_device_counts_the_renderings_joined_and_the_copies_ahead() {
         each_device(|name, _, device| {
             let scene = Scene::new(name, &device);
             let ring = private(&device, 4 * APART);
+            let own = pulls(&device).then(|| [(); 4].map(|()| private(&device, APART)));
+            let place = |cell: u32| match &own {
+                Some(own) => (&own[cell as usize], 0),
+                None => (&ring, u64::from(cell) * APART),
+            };
             let counted = || {
                 let metrics = device.counters().metrics();
                 (metrics.renderings_joined, metrics.copies_ahead)
@@ -1196,8 +1224,9 @@ mod on_device {
             let before = counted();
             let cb = scene.command_buffer();
             for cell in 0..4 {
-                scene.update(&cb, cell, &ring, u64::from(cell) * APART);
-                scene.draw(&cb, cell == 0, &ring, u64::from(cell) * APART);
+                let (buffer, at) = place(cell);
+                scene.update(&cb, cell, buffer, at);
+                scene.draw(&cb, cell == 0, buffer, at);
             }
             ran(name, &cb);
             let after = counted();
