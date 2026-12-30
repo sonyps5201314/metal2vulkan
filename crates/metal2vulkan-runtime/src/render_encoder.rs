@@ -135,9 +135,9 @@ use metal2vulkan::metal::{
     TessellationControlPointIndexType, TriangleFillMode, Winding,
 };
 use metal2vulkan::pipeline::{
-    in_place_word, ConvertedPlanes, IndirectDrawLayout, IndirectMeshLayout, OwnKernel,
-    PrecisionNote, Stage, XrSrgbState, YCbCrDraw, YCbCrStoreBlock, INPUT_ATTACHMENT_SET, IN_PLACE,
-    IN_PLACE_COLORS,
+    in_place_word, BlendColorOrder, ConvertedPlanes, IndirectDrawLayout, IndirectMeshLayout,
+    OwnKernel, PrecisionNote, Stage, XrSrgbState, YCbCrDraw, YCbCrStoreBlock, INPUT_ATTACHMENT_SET,
+    IN_PLACE, IN_PLACE_COLORS,
 };
 use std::cell::OnceCell;
 use std::ops::Range;
@@ -2878,12 +2878,14 @@ impl RenderCommandEncoder {
     fn set_base(&mut self, state: Lent<RenderPipelineState>) {
         let extended = state.extended();
         self.unsized_memory = state.inner.compiled.object_memory.is_some();
-        let rotates = |of: &Option<Lent<RenderPipelineState>>| {
-            (of.as_ref()).is_some_and(|of| of.inner.compiled.draws.rotated_blend_color)
+        let order = |of: &Option<Lent<RenderPipelineState>>| {
+            (of.as_ref()).map_or(BlendColorOrder::Metal, |of| {
+                of.inner.compiled.draws.blend_color_order
+            })
         };
-        let before = rotates(&self.pipeline);
+        let before = order(&self.pipeline);
         self.pipeline = Some(state.clone());
-        if rotates(&self.pipeline) != before {
+        if order(&self.pipeline) != before {
             self.dirty |= BLEND;
         }
         self.building().last_draw.pipeline = None;
@@ -3127,19 +3129,30 @@ impl RenderCommandEncoder {
                 }
             }
         }
-        let aliased = self.declared.all.alias_write.is_some();
-        let through = draws.through_handles().at_border(self.border);
-        let reached = Kinds::reached(&self.core.counters, through, aliased);
+        // Asked where such a texture is at a slot, and of a state that may reach past its slots
+        // while one that asks lives: every other draws through what its slots ask, and no sampler
+        // asks it for a border.
+        let live = (&self.core.counters, self.declared.all.alias_write.is_some());
+        let past = base.inner.compiled.past_slots && Kinds::asked(live.0, live.1);
+        let reached = match codes || past {
+            true => {
+                let reads = || self.reads_a_border(&base);
+                let (kinds, border) = draws.through_handles().kinds(live, codes, reads);
+                self.borderless = codes && !kinds.has_borders();
+                self.border = border;
+                kinds
+            }
+            false => {
+                (self.borderless, self.border) = (false, true);
+                Kinds::default()
+            }
+        };
         chroma.kinds = match srgb {
             true => reached.sampled(self.xr_srgb_states(chroma)),
             false => reached,
         };
         extended |= reached.maps();
-        let reads = || self.reads_a_border(&base);
-        let (borders, border) = through.borders(&self.core.counters, codes, reads);
-        chroma.kinds = (chroma.kinds.extended(extended))
-            .srgb_planes(srgb_planes)
-            .borders(borders);
+        chroma.kinds = chroma.kinds.extended(extended).srgb_planes(srgb_planes);
         if reached != Kinds::default() && !base.lowers_every_stage() {
             if reached.pairs() {
                 return Err(compiled_function());
@@ -3150,7 +3163,8 @@ impl RenderCommandEncoder {
             if reached.srgb() {
                 return Err(crate::texture::undecoded_xr_srgb(None));
             }
-            if let Some(pixel_format) = live_padded_plane(&self.core.counters) {
+            let padded = || live_padded_plane(&self.core.counters);
+            if let Some(pixel_format) = reached.padded().then(padded).flatten() {
                 return Err(crate::texture::unconverted(pixel_format));
             }
             if let (true, Some(gap)) = (reached.aliased(), self.declared.all.alias_write) {
@@ -3231,8 +3245,6 @@ impl RenderCommandEncoder {
         let fold = Fold::new(self.fold.depth(), self.fold.viewport(), pulled);
         // Nearly every content is made for no alias, and their lists cost more to compare.
         let aliased = aliases.any() || self.aliases.any();
-        self.borderless = codes && !borders;
-        self.border = border;
         if (words, chroma, fold) == (self.words, self.chroma, self.folded)
             && (!aliased || aliases == self.aliases)
             && !self.unsized_memory
@@ -3884,13 +3896,16 @@ impl RenderCommandEncoder {
                 (self.facts.nil, &self.core.arrays.tables),
                 [factors, patches, control_points],
             ),
-            [
-                self.alpha_test,
-                self.viewports.len() as u32,
-                self.factor_stride as u32,
-                self.factor_scale.to_bits(),
-                self.patch_control_points,
-            ],
+            (
+                [
+                    self.alpha_test,
+                    self.viewports.len() as u32,
+                    self.factor_stride as u32,
+                    self.factor_scale.to_bits(),
+                    self.patch_control_points,
+                ],
+                &self.blend_color,
+            ),
             (
                 |at| depth_range(&self.viewports[at], self.raster.clip.clamps()),
                 |at| self.mapped(at).1,
@@ -4433,6 +4448,10 @@ impl RenderCommandEncoder {
         }
         self.blend_color = color;
         self.dirty |= BLEND;
+        let pushes = |of: &Lent<RenderPipelineState>| of.inner.compiled.draws.pushes_blend_color;
+        if self.pipeline.as_ref().is_some_and(pushes) {
+            self.push_filled = false;
+        }
     }
 
     /// `setAlphaTestReferenceValue:` (Apple SPI, of OpenGL on Metal): the reference a state with
@@ -6894,7 +6913,8 @@ impl RenderCommandEncoder {
         // one's end leaves a content with their map, which reads every texture right, until
         // something else binds one again. So does a declared write of a texture written through its
         // storage alias. A draw whose content is bound again anyway asks it there.
-        if let (true, Some(base)) = (self.facts.held, &self.base) {
+        let past = (self.base.as_ref()).filter(|base| base.inner.compiled.past_slots);
+        if let (true, Some(base)) = (self.facts.held, past) {
             let draws = &base.inner.compiled.draws;
             let through = draws.through_handles().at_border(self.border);
             let aliased = self.declared.all.alias_write.is_some();
@@ -7973,8 +7993,10 @@ impl RenderCommandEncoder {
         };
         // What a twin folds of a viewport: its depth range, and its map where the twin folds one.
         let range = |at: usize| depth_range(&self.viewports[at], self.raster.clip.clamps());
-        let sides = self.core.limits.viewport_sides();
-        let map = |at: usize| mapped(&self.viewports[at], self.pass.area, sides).1;
+        let map = |at: usize| {
+            let sides = self.core.limits.viewport_sides();
+            mapped(&self.viewports[at], self.pass.area, sides).1
+        };
         fill_push(
             (&mut self.push, &mut self.blocks),
             (
@@ -7982,13 +8004,16 @@ impl RenderCommandEncoder {
                 (self.facts.nil, &self.core.arrays.tables),
                 [factors, patches, control_points],
             ),
-            [
-                self.alpha_test,
-                self.viewports.len() as u32,
-                self.factor_stride as u32,
-                self.factor_scale.to_bits(),
-                self.patch_control_points,
-            ],
+            (
+                [
+                    self.alpha_test,
+                    self.viewports.len() as u32,
+                    self.factor_stride as u32,
+                    self.factor_scale.to_bits(),
+                    self.patch_control_points,
+                ],
+                &self.blend_color,
+            ),
             (range, map),
             (&self.pass, elsewhere),
             state,
@@ -10383,10 +10408,12 @@ impl RenderCommandEncoder {
             }
             if dirty & BLEND != 0 {
                 let mut color = self.blend_color;
-                let rotated =
-                    |of: &Lent<RenderPipelineState>| of.inner.compiled.draws.rotated_blend_color;
-                if self.pipeline.as_ref().is_some_and(rotated) {
-                    color.rotate_right(1);
+                let order =
+                    |of: &Lent<RenderPipelineState>| of.inner.compiled.draws.blend_color_order;
+                match self.pipeline.as_ref().map(order) {
+                    Some(BlendColorOrder::Rotated) => color.rotate_right(1),
+                    Some(BlendColorOrder::Exchanged) => color.swap(0, 2),
+                    _ => {}
                 }
                 if needed(&mut held.blend, color.map(f32::to_bits)) {
                     device.cmd_set_blend_constants(command, &color);
@@ -11660,10 +11687,12 @@ fn store_converted(
     unsafe { reserved.write(0, &block) };
     // One invocation a chroma pair of the box, rounded out to whole groups where a pair is a
     // group's.
-    let pairs = |first: u32, end: u32| match planes.layout.halved() {
+    let pairs = |halved: bool, first: u32, end: u32| match halved {
         true => end.div_ceil(2) - first / 2,
         false => end - first,
     };
+    let [across, down] = planes.layout.halved();
+    let (across, down) = (pairs(across, x0, x1), pairs(down, y0, y1));
     let groups = |n: u32| n.div_ceil(YCbCrStoreBlock::WORKGROUP);
     let push = reserved.placed.address.to_le_bytes();
     let device = &core.device;
@@ -11677,7 +11706,7 @@ fn store_converted(
         if building.push_needed(&push) {
             device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
         }
-        device.cmd_dispatch(command, groups(pairs(x0, x1)), groups(pairs(y0, y1)), 1);
+        device.cmd_dispatch(command, groups(across), groups(down), 1);
     }
     building.count(Metric::YCbCrStoreDispatches);
     let whole = [x0, y0] == [0, 0] && [x1, y1] == y.planes[0].extent;
@@ -12020,10 +12049,11 @@ struct Elsewhere<'a> {
 /// through its second element, the shadow's; a colour attachment of `pass` the fragment function
 /// reads is read through its texture's second element; a slot or colour of `in_place` reads its
 /// colour's input attachment, or a colour its tile image, its word's bit 31 set; the sample
-/// positions are the pass's; the alpha test's code and the encoder's viewport count are the
-/// encoder's; a patch draw's addresses are those of its tessellation factors, its patch indices and
-/// its control-point indices, `[factors, patches, control_points]`, each 0 where it has none, and
-/// its factors' instance stride and scale the encoder's, with its count of control points a patch.
+/// positions are the pass's; the alpha test's code, the blend color and the encoder's viewport
+/// count are the encoder's; a patch draw's addresses are those of its tessellation factors, its
+/// patch indices and its control-point indices, `[factors, patches, control_points]`, each 0 where
+/// it has none, and its factors' instance stride and scale the encoder's, with its count of control
+/// points a patch.
 ///
 /// Out of line: a draw whose push bytes are held never calls it, and pays nothing for it.
 #[inline(never)]
@@ -12034,7 +12064,7 @@ fn fill_push(
         (Owns, &IndexTables),
         [u64; 3],
     ),
-    [alpha_test, viewports, stride, scale, points]: [u32; 5],
+    ([alpha_test, viewports, stride, scale, points], blend_color): ([u32; 5], &[f32; 4]),
     (range, map): (impl Fn(usize) -> [u32; 4], impl Fn(usize) -> [f32; 4]),
     (pass, elsewhere): (&Pass, Option<&Elsewhere<'_>>),
     state: &RenderPipelineState,
@@ -12071,7 +12101,8 @@ fn fill_push(
             | FieldValue::TextureLevelBase(_)
             | FieldValue::TextureWordBase(_)
             | FieldValue::TexelBufferMemory(_) => {
-                let read = |slot| draws.storage_reads.contains(&(table, slot));
+                // By value: a borrow of the loop's `table` would have every field store it.
+                let read = move |slot| draws.storage_reads.contains(&(table, slot));
                 tables.write_seldom(named, value, read, &mut bytes[at..]);
             }
             FieldValue::ConstantData => {
@@ -12167,6 +12198,7 @@ fn fill_push(
             FieldValue::AlphaTestReference => {
                 bytes[at..at + 4].copy_from_slice(&alpha_test.to_le_bytes());
             }
+            FieldValue::BlendColor => blend_color_push(&mut bytes[at..], blend_color),
             FieldValue::SamplePositions => {
                 let words = crate::positions::words(&pass.set_positions, pass.samples);
                 for (to, word) in bytes[at..at + 16]
@@ -12219,16 +12251,7 @@ fn fill_push(
             FieldValue::ViewportFold => {
                 bytes[at..at + 16].copy_from_slice(map(0).map(f32::to_le_bytes).as_flattened());
             }
-            FieldValue::ViewportFolds => {
-                for (of, folds) in bytes[at..].as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                    if of >= viewports.max(1) as usize {
-                        break;
-                    }
-                    let (range, map) = (range(of), map(of).map(f32::to_bits));
-                    let words = [range, map].map(|fold| fold.map(u32::to_le_bytes));
-                    folds.copy_from_slice(words.as_flattened().as_flattened());
-                }
-            }
+            FieldValue::ViewportFolds => folds_push(&mut bytes[at..], viewports, &range, &map),
             // A direct draw is every command's: the whole range, and command 0.
             FieldValue::IndirectRange => bytes[at..at + 8].copy_from_slice(&whole.to_le_bytes()),
             FieldValue::IndirectSequence
@@ -12255,6 +12278,26 @@ fn fill_push(
             // README, Known gaps of textures): its draws reach every texture's image.
             FieldValue::TextureRows(_) => {}
         }
+    }
+}
+
+/// Writes what a content folds of each of the `viewports` set, one at least, at the start of
+/// `bytes`: its depth range, then its map, as [`fill_push`] has them.
+///
+/// Out of line: a draw of any other content pays nothing for it.
+#[cold]
+#[inline(never)]
+fn folds_push(
+    bytes: &mut [u8],
+    viewports: u32,
+    range: &impl Fn(usize) -> [u32; 4],
+    map: &impl Fn(usize) -> [f32; 4],
+) {
+    let places = bytes.as_chunks_mut::<32>().0.iter_mut();
+    for (of, folds) in places.enumerate().take(viewports.max(1) as usize) {
+        let (range, map) = (range(of), map(of).map(f32::to_bits));
+        let words = [range, map].map(|fold| fold.map(u32::to_le_bytes));
+        folds.copy_from_slice(words.as_flattened().as_flattened());
     }
 }
 
@@ -12344,6 +12387,15 @@ fn mesh_record(
     };
     mesh_push::<true>(places, draws, &call.regions, (counts, record));
     Ok(())
+}
+
+/// Writes the encoder's blend color at the start of `bytes`, red first ([`fill_push`]).
+///
+/// Out of line: a draw of any other content pays nothing for it.
+#[cold]
+#[inline(never)]
+fn blend_color_push(bytes: &mut [u8], color: &[f32; 4]) {
+    bytes[..16].copy_from_slice(color.map(f32::to_le_bytes).as_flattened());
 }
 
 /// Patches `push` and `blocks`, as [`fill_push`] filled them for `draws`, for an execution of

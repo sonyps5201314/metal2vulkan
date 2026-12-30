@@ -3253,7 +3253,14 @@ fn pointee_size_and_layout_checks() {
     let f32t = b.float();
     let i32t = b.int(32);
     let st = b.struct_ty(&[f32t, i32t]);
-    let arr = b.array(i32t, 4);
+    let records = [0, 1, 4].map(|n| b.array(st, n));
+    let rows = b.array(st, 3);
+    let rows = [0, 4].map(|n| b.array(rows, n));
+    let numbers = [0, 3, 4, 5].map(|n| b.array(f32t, n));
+    let packed = [0, 4].map(|n| b.array(numbers[1], n));
+    let pointer = b.ptr(AddrSpace::Constant);
+    let pointers = [0, 1, 4].map(|n| b.array(pointer, n));
+    let holder = b.struct_ty(&[pointer]);
     let m = b.finish().unwrap();
     let mut me = meter();
     let layouts = TypeLayouts::new(m.data_layout(), m.types(), &mut me).unwrap();
@@ -3311,7 +3318,8 @@ fn pointee_size_and_layout_checks() {
         name: None,
     };
     let check = |abi: &AirAbi, p: &ParamBinding, pointee| {
-        pointee_check(abi, &layouts, p, pointee, &site, &mut meter()).map_err(abi_kind)
+        let laid = (m.types(), &layouts);
+        pointee_check(abi, laid, p, pointee, &site, &mut meter()).map_err(abi_kind)
     };
     let fields = abi(vec![member(0, 4, 0, None), member(4, 4, 0, None)]);
     let s0 = Some(StructRef(0));
@@ -3401,9 +3409,122 @@ fn pointee_size_and_layout_checks() {
         check(&bitfield, &param(Some(8), None, None, s0), st),
         Ok(())
     );
-    // An array pointee.
-    let whole = abi(vec![member(0, 4, 4, None)]);
-    assert_eq!(check(&whole, &param(Some(16), None, None, s0), arr), Ok(()));
+    // A reference or a pointer to an array of records, of no length, of one, or of arrays: the size
+    // stated and the members are one record's, and the buffer size, of a known length alone, is the
+    // whole's.
+    let role = |mut p: ParamBinding, of: fn(BufferArg) -> ParamRole| {
+        let ParamRole::Buffer(arg) = p.role else {
+            unreachable!("a buffer")
+        };
+        p.role = of(arg);
+        p
+    };
+    let roles: [fn(BufferArg) -> ParamRole; 3] = [
+        ParamRole::Buffer,
+        ParamRole::ArgumentBuffer,
+        ParamRole::Threadgroup,
+    ];
+    let wrong = || Err(AbiError::TypeSizeMismatch);
+    let arrays = (records.into_iter().zip([None, Some(8), Some(32)]))
+        .chain(rows.into_iter().zip([None, Some(96)]));
+    for (pointee, whole) in arrays {
+        for of in roles {
+            let stated = |size, whole| role(param(size, Some(4), whole, s0), of);
+            for whole in [None, whole] {
+                assert_eq!(check(&fields, &stated(Some(8), whole), pointee), Ok(()));
+                assert_eq!(check(&fields, &stated(None, whole), pointee), Ok(()));
+            }
+            // Neither the whole array's size nor any other is an element's.
+            for size in [0, 4, 12, 16, 24, 32, 96] {
+                assert_eq!(check(&fields, &stated(Some(size), None), pointee), wrong());
+            }
+            assert_eq!(check(&fields, &stated(Some(8), Some(20)), pointee), wrong());
+            // A member past one element's end lies in no element, however many follow.
+            for past in [member(8, 4, 0, None), member(4, 4, 2, None)] {
+                assert_eq!(
+                    check(&abi(vec![past]), &stated(Some(8), None), pointee),
+                    Err(AbiError::StructInfoMismatch)
+                );
+            }
+        }
+    }
+    // A threadgroup argument's array of numbers states one number, or one packed vector, which is
+    // an array of two to four numbers itself.
+    let shared = |size, whole| role(param(size, Some(4), whole, None), ParamRole::Threadgroup);
+    for pointee in numbers {
+        assert_eq!(check(&plain, &shared(Some(4), None), pointee), Ok(()));
+        assert_eq!(check(&plain, &shared(Some(8), None), pointee), wrong());
+        assert_eq!(check(&plain, &shared(Some(0), None), pointee), wrong());
+    }
+    assert_eq!(check(&plain, &shared(Some(20), None), numbers[3]), wrong());
+    assert_eq!(check(&plain, &shared(Some(12), None), numbers[1]), Ok(()));
+    assert_eq!(check(&plain, &shared(Some(12), None), packed[0]), Ok(()));
+    assert_eq!(
+        check(&plain, &shared(Some(12), Some(48)), packed[1]),
+        Ok(())
+    );
+    assert_eq!(
+        check(&plain, &shared(Some(48), Some(48)), packed[1]),
+        wrong()
+    );
+    // A pointer to pointers, or to an array of them, states one pointer's size and the members of
+    // the struct each pointer leads to, wherever they lie in it.
+    let led = abi(vec![member(0, 16, 0, None), member(16, 16, 4, None)]);
+    let ends = [Some(8), Some(8), Some(32)];
+    for (pointee, whole) in
+        ([pointer].into_iter().zip([Some(8)])).chain(pointers.into_iter().zip(ends))
+    {
+        for of in [ParamRole::Buffer, ParamRole::Threadgroup] {
+            let stated = |size, whole| role(param(size, Some(8), whole, s0), of);
+            assert_eq!(check(&led, &stated(Some(8), whole), pointee), Ok(()));
+            assert_eq!(check(&led, &stated(Some(8), None), pointee), Ok(()));
+            // The size is the pointer's and no other, the struct's included.
+            for size in [0, 4, 16, 32, 80] {
+                assert_eq!(check(&led, &stated(Some(size), None), pointee), wrong());
+            }
+            assert_eq!(check(&led, &stated(Some(8), Some(12)), pointee), wrong());
+            // Unstated, nothing says the members are not the element's own.
+            assert_eq!(
+                check(&led, &stated(None, None), pointee),
+                Err(AbiError::StructInfoMismatch)
+            );
+            // The members stay held to one another: a nested one lies in the one that holds it, and
+            // none past what an address counts.
+            let nested = |leaf| AirAbi {
+                structs: vec![
+                    StructInfo {
+                        members: vec![member(16, 16, 0, Some(StructRef(1)))],
+                    },
+                    StructInfo {
+                        members: vec![leaf],
+                    },
+                ],
+                ..abi(vec![])
+            };
+            let stated = stated(Some(8), None);
+            assert_eq!(
+                check(&nested(member(8, 8, 0, None)), &stated, pointee),
+                Ok(())
+            );
+            for leaf in [member(16, 4, 0, None), member(8, 4, 3, None)] {
+                assert_eq!(
+                    check(&nested(leaf), &stated, pointee),
+                    Err(AbiError::StructInfoMismatch)
+                );
+            }
+        }
+        // An argument buffer's members are its own, so a pointer's eight bytes hold them.
+        let own = role(param(Some(8), Some(8), None, s0), ParamRole::ArgumentBuffer);
+        assert_eq!(
+            check(&led, &own, pointee),
+            Err(AbiError::StructInfoMismatch)
+        );
+    }
+    // A struct of one pointer is no pointer: its members are its own.
+    assert_eq!(
+        check(&led, &param(Some(8), Some(8), None, s0), holder),
+        Err(AbiError::StructInfoMismatch)
+    );
 
     // The member walk follows nested layouts with an explicit stack: a chain far past the
     // nesting cap (decode refuses one, but the walk does not rely on that) is checked on a
@@ -5853,6 +5974,8 @@ fn core_image_pointer_sizes_are_checked_against_typed_pointees() {
     let float = b.float();
     let f4 = b.vector(float, 4);
     let m4 = b.array(f4, 4);
+    let record = b.struct_ty(&[float, float]);
+    let records = b.array(record, 4);
     let m = b.finish().unwrap();
     let layouts = TypeLayouts::new(m.data_layout(), m.types(), &mut meter()).unwrap();
     let check = |role, pointee| {
@@ -5863,7 +5986,8 @@ fn core_image_pointer_sizes_are_checked_against_typed_pointees() {
             type_name: None,
             name: None,
         };
-        core_image_pointee_check(&layouts, &p, pointee, &Site::module()).map_err(abi_kind)
+        let laid = (m.types(), &layouts);
+        core_image_pointee_check(laid, &p, pointee, &Site::module(), &mut meter()).map_err(abi_kind)
     };
     let pointer = |size, align| CoreImageRole::Pointer {
         access: Access::Read,
@@ -5875,6 +5999,16 @@ fn core_image_pointer_sizes_are_checked_against_typed_pointees() {
     // The size disagrees with the pointee, and the alignment is not a power of two.
     assert_eq!(check(pointer(48, 16), m4), Err(AbiError::TypeSizeMismatch));
     assert_eq!(check(pointer(64, 12), m4), Err(AbiError::TypeSizeMismatch));
+    // A reference to an array states its element: one vector of these four, and one record.
+    assert_eq!(check(pointer(16, 16), m4), Ok(()));
+    let record = |size| CoreImageRole::Pointer {
+        access: Access::Read,
+        size,
+        align: 4,
+        layout: Some(StructRef(0)),
+    };
+    assert_eq!(check(record(8), records), Ok(()));
+    assert_eq!(check(record(32), records), Err(AbiError::TypeSizeMismatch));
     // No other role states a pointee size.
     assert_eq!(check(CoreImageRole::Matrix, m4), Ok(()));
 }

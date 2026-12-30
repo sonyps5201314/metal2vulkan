@@ -2465,7 +2465,8 @@ pub(crate) fn stage_in_attributes(spec: &air::Entry) -> BTreeSet<u32> {
 /// keyed under names them and nothing else. It decodes and specializes only (the entry `entries`
 /// holds, or one made there now), as a key before compiling does.
 ///
-/// `inputs` without a stage-input descriptor is its own answer, decoding nothing: a kernel that
+/// `inputs` without a stage-input descriptor, or with one that sets no attribute, which is as none
+/// (`StageInputDescriptor::check_layouts`), is its own answer, decoding nothing: a kernel that
 /// states none, and every other stage, keep the inputs they were given.
 pub(crate) fn kernel_inputs_read(
     fd: &FunctionDescriptor,
@@ -2474,7 +2475,8 @@ pub(crate) fn kernel_inputs_read(
     m: &mut Meter,
 ) -> Result<LowerInputs, Error> {
     guarded(|| {
-        let Some(given) = inputs.stage_input.as_ref() else {
+        let stated = inputs.stage_input.as_ref();
+        let Some(given) = stated.filter(|s| s.sets_an_attribute()) else {
             return Ok(inputs.clone());
         };
         let depth = inputs.max_call_stack_depth.unwrap_or(1);
@@ -2568,12 +2570,14 @@ fn colors_fetched(spec: &air::Entry) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// A fragment stage's lowering inputs under variant `v` on `p` that need no decoded entry: the
-/// key's, whether pass `d` rasterizes more than one sample (`LoweringInputs::multisampled`), and
-/// how its color attachments hold what it writes (`LoweringInputs::held_colors`).
+/// A fragment stage's lowering inputs under variant `v` on `p` that need no more of its decoded
+/// entry than the colors it writes, `written`: the key's, whether pass `d` rasterizes more than one
+/// sample (`LoweringInputs::multisampled`), and how its color attachments hold what it writes
+/// (`LoweringInputs::held_colors`).
 pub(crate) fn fragment_inputs(
     d: FragmentPass<'_>,
     v: &VariantKey,
+    written: impl IntoIterator<Item = u32>,
     p: &DeviceProfile,
 ) -> LowerInputs {
     let mut out = v.lowering_inputs(crate::pipeline::sym::Stage::Fragment);
@@ -2593,14 +2597,15 @@ pub(crate) fn fragment_inputs(
         alpha_to_one: d.alpha_to_one && opaque.is_none(),
         ..d
     };
-    // Every attachment's, whether the function writes it or not: the map needs no decode, and the
-    // function records the entries of those it writes.
+    // Every attachment's, whether the function writes it or not: the function records the entries
+    // of those it writes.
     let modes = (
         d.alpha_to_coverage,
         d.alpha_to_one,
         d.texture_write_rounding_mode,
     );
-    out.held_colors = crate::pipeline::color_writes::held_colors(d.color_attachments, modes, p);
+    let attachments = crate::pipeline::color_writes::Attachments::of(d.color_attachments, written);
+    out.held_colors = crate::pipeline::color_writes::held_colors(attachments, modes, p);
     let inputs = u32::from(v.input_attachments);
     if inputs > 0 || v.tile_image_attachments {
         out.input_attachments = crate::pipeline::color_writes::input_attachments(
@@ -2766,7 +2771,7 @@ fn lower_inputs_with(
             Ok(key::canonical_inputs(&out))
         }
         InputsFrom::Fragment(d, variant, written, primitive, varyings, uniform) => {
-            let mut out = fragment_inputs(d, variant, p);
+            let mut out = fragment_inputs(d, variant, colors_written(spec), p);
             let color = |a: u32| d.color_attachments.get(a as usize).copied().flatten();
             // The colors of a signed-integer pixel format, written or read: an integer read
             // fetches the attachment's own view through an `int` image (`lower::fragment::color`'s
