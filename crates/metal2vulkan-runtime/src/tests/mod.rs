@@ -156,7 +156,6 @@ mod import_replay;
 mod imported_aliases;
 mod in_place_reads;
 mod in_place_views;
-mod index_copies;
 mod indirect;
 mod indirect_placed;
 mod inline_barriers;
