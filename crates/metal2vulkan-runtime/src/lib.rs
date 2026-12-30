@@ -42,6 +42,7 @@ mod device;
 mod dgc;
 mod driver_bugs;
 mod dynamic;
+mod each_pixel;
 mod either;
 mod encoded;
 mod encoded_dispatch;
@@ -103,6 +104,7 @@ mod shadow;
 mod stage;
 mod staging;
 mod state_ids;
+mod stencil_values;
 mod submit;
 mod submit_calls;
 mod surface;
@@ -164,7 +166,8 @@ pub use import::ImportHandle;
 pub use indirect::{IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType};
 pub use instance::{Instance, PhysicalDevice};
 pub use memory::{
-    AllocationId, AllocationInfo, BlockCaptureInfo, BlockId, BlockInfo, BlockMappings, MemoryClass,
+    AllocationId, AllocationInfo, BlockCaptureInfo, BlockId, BlockInfo, BlockMappings, MakeCause,
+    MemoryClass,
 };
 /// `MTLLibrary`: the translator's, read from AIR or a metallib.
 /// `MTLSamplerDescriptor`: the translator's.

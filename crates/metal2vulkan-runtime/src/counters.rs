@@ -1192,6 +1192,13 @@ impl Counters {
         self.most(Metric::CacheLookupMaxNanos, nanos);
     }
 
+    /// Counts a creation's wait of `nanos` for a full part of the pipeline cache
+    /// ([`Metrics::pipeline_cache_part_read_nanos`]).
+    pub(crate) fn pipeline_cache_part_read(&self, nanos: u64) {
+        self.count_by(Metric::PipelineCachePartReadNanos, nanos);
+        self.most(Metric::PipelineCachePartReadMaxNanos, nanos);
+    }
+
     /// A `vkFlushMappedMemoryRanges` or `vkInvalidateMappedMemoryRanges` call over `bytes` bytes
     /// of Shared memory ([`Metrics::shared_flushes`] and the three after it) that took `nanos`
     /// nanoseconds ([`Metrics::shared_flush_nanos`], [`Metrics::shared_invalidate_nanos`]), a
@@ -2310,7 +2317,10 @@ counted! {
     /// after, and moves nothing, where a copy or a move its first draw needs goes ahead of it and
     /// leaves nothing to move, where the pass touches nothing the passes before it touched
     /// ([`passes_apart`](Self::passes_apart)), or where the pass neither begins a rendering nor
-    /// resolves an image directly).
+    /// resolves an image directly). A pass that touches nothing an earlier one touched has one all
+    /// the same where the driver-bug row
+    /// [`DriverBug::UnblendedBetweenBlends`](crate::floor::DriverBug::UnblendedBetweenBlends)
+    /// applies and it clears a colour of one sample behind a blended draw.
     pass_start_barriers: u64 = PassStartBarriers,
     /// Of [`barriers`](Self::barriers), the barrier at a render pass's end that moves its
     /// attachments back to their home layouts. A pass that moves none home owes its barrier: the
@@ -3007,16 +3017,23 @@ counted! {
     /// The longest such wait, in nanoseconds; a maximum since the device was made, so the
     /// difference of two reads does not apply to it.
     pipeline_cache_lock_wait_max_nanos: u64 = PipelineCacheLockWaitMaxNanos,
+    /// The nanoseconds of [`host_time`](crate::host_time) creations spent, in total, on a full part of
+    /// the pipeline cache no creation of the device needed before and the cache thread had not read:
+    /// reading it from the cache directory, with the driver's call that takes its data, or waiting
+    /// for a thread that reads it. Metal has no counterpart: its compiler service keeps its own
+    /// cache.
+    pipeline_cache_part_read_nanos: u64 = PipelineCachePartReadNanos,
+    /// The longest such read or wait, in nanoseconds; a maximum since the device was made, so the
+    /// difference of two reads does not apply to it.
+    pipeline_cache_part_read_max_nanos: u64 = PipelineCachePartReadMaxNanos,
     /// The nanoseconds of [`host_time`](crate::host_time) threads that made states and pipelines
     /// spent reading the cache directory: looking for lowerings, refusals and render contents'
     /// records
     /// ([`DeviceOptions::pipeline_cache_dir`](crate::DeviceOptions::pipeline_cache_dir)), in
     /// total, each lookup from its start to its answer: a miss's, which asks the disk only until
     /// the device has read the directory's file names, and a hit's, with its read and its decoding;
-    /// reading a full part of the pipeline cache that no creation of the device needed before, with
-    /// the driver's call that takes its data, or waiting for a thread that reads it; and reading the
-    /// entry of a kernel's pipeline past the stage bound. No such thread writes there, but to remove
-    /// a file that does not check. Not in
+    /// and reading the entry of a kernel's pipeline past the stage bound. No such thread writes
+    /// there, but to remove a file that does not check. Not in
     /// [`translation_nanos`](Self::translation_nanos). Metal has no counterpart: Metal's compiler
     /// service keeps its own cache.
     cache_lookup_nanos: u64 = CacheLookupNanos,
@@ -3338,10 +3355,11 @@ counted! {
     /// Idle allocations freed: by the block-maker thread one at a time, each once it had been idle,
     /// holding no live block, for 250 ms and for 1,024 of the device's events (its takes of blocks,
     /// its copies' spans of the staging regions and its command buffers committed), or once the
-    /// device was quiet, nothing in flight and no event for a second, the reserve of a class that
-    /// held no block included; and, whatever their age, by an allocation whose first call failed
-    /// for want of memory, in its own pass ([`allocation_retries`](Self::allocation_retries)). By
-    /// cause in [`idle_frees_by_cause`](Self::idle_frees_by_cause).
+    /// device was quiet, nothing in flight and no event for a second, each class's reserve
+    /// included where the device held no block; and, whatever their age, by an allocation whose
+    /// first call failed for want of memory, in its own pass
+    /// ([`allocation_retries`](Self::allocation_retries)). By cause in
+    /// [`idle_frees_by_cause`](Self::idle_frees_by_cause).
     allocations_freed: u64,
     /// `vkQueueSubmit2` calls that met one of the block-maker thread's `vkFreeMemory` calls, or one
     /// of an allocation's own pass of idle memory on another thread
@@ -3780,7 +3798,11 @@ counted! {
     /// ([`visibility_queries_split`](Self::visibility_queries_split)). 0 on a device with the
     /// extension. Metal draws once. A copy of bytes into a multisample
     /// texture's stencil records them too ([`sample_copies`](Self::sample_copies)): the 8 beyond
-    /// its first, which clears the region's samples, one for each bit.
+    /// its first, which clears the region's samples, one for each bit. And for a state whose
+    /// function writes a colour or memory too, whose draw runs once, the draws that store its
+    /// outputs behind it, for each layer of the pass: one that zeroes the bits the depth-stencil
+    /// state replaces wherever a fragment wrote, and one for each of them, once for consecutive
+    /// draws that replace the same bits.
     stencil_bit_draws: u64 = StencilBitDraws,
     /// Blit copies between a buffer and the samples of a multisample texture's colour, depth or
     /// stencil
@@ -4209,8 +4231,8 @@ pub struct IdleFrees {
     /// Passed over: idle for 250 ms and for 1,024 of the device's events, both, with the
     /// device in use.
     pub passed_over: u64,
-    /// Freed once the device was quiet: nothing in flight and no event for a second. The reserve
-    /// of a class that held no block is among them; that of a class that holds one stays.
+    /// Freed once the device was quiet: nothing in flight and no event for a second. Each class's
+    /// reserve is among them where the device held no block; while it holds one they stay.
     pub quiet: u64,
     /// Freed whatever their age by an allocation whose first call failed for want of memory, in
     /// its own pass or the block-maker thread's ([`Metrics::allocation_retries`]), or by a replay
@@ -4451,7 +4473,7 @@ counted! {
     /// not yet freed, which it frees once 250 ms and 1,024 of the device's events have passed
     /// since each went idle, and the reserve made ahead of need, the class's wholly free unit (one
     /// allocation of 16 MiB, at most). Once the device is quiet, the reserve alone where the
-    /// class holds a block, and none where it holds none.
+    /// device holds a block of either class, and none where it holds none.
     shared_idle_bytes: u64 = SharedIdleBytes,
     /// Bytes of idle Private allocations, as [`shared_idle_bytes`](Self::shared_idle_bytes) for
     /// Shared ones.
@@ -4467,7 +4489,8 @@ counted! {
     private_idle_age_nanos: u64,
     /// Bytes of the Shared reserve: the idle allocation made ahead of need that the idle rule does
     /// not free while the device is in use, nor once it is quiet while the class holds a block,
-    /// the class's wholly free unit, the last idle one of 16 MiB in the order made.
+    /// the class's wholly free unit, the last idle one of 16 MiB in the order made, one that held
+    /// a block before one that never did.
     /// Counted in [`shared_idle_bytes`](Self::shared_idle_bytes) too. Set by the block-maker
     /// thread in each of its passes, as
     /// [`shared_idle_age_nanos`](Self::shared_idle_age_nanos) is.

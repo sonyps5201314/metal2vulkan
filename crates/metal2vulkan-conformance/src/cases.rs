@@ -432,6 +432,7 @@ pub mod stencil_beside_depth_samples;
 pub mod stencil_resolve_pairs;
 pub mod stencil_resolved_sample;
 pub mod stencils_and_reads;
+pub mod stencils_beside_colours;
 pub mod stitched_functions;
 pub mod storage_alias_writes;
 pub mod stored_fragments;
@@ -446,6 +447,7 @@ pub mod switch_arms;
 pub mod swizzled_storage;
 pub mod table_draws;
 pub mod table_frames;
+pub mod target_rounds;
 pub mod target_views;
 pub mod tessellation_crossings;
 pub mod tessellation_rendered;
@@ -858,6 +860,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(drawn_shapes::all()),
         boxed(frame_queues::all()),
         boxed(frame_rounds::all()),
+        boxed(target_rounds::all()),
         boxed(indirect_command_states::all()),
         boxed(indirect_command_changes::all()),
         boxed(kernel_encoded_dispatches::all()),
@@ -1036,6 +1039,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(seldom_loads::all()),
         boxed(seldom_words::all()),
         boxed(stencils_and_reads::all()),
+        boxed(stencils_beside_colours::all()),
         boxed(extended_range_depths::all()),
         boxed(words_and_slots::all()),
         boxed(word_texels::all()),

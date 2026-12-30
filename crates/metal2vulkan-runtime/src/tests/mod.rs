@@ -93,6 +93,7 @@ mod drawn_again;
 mod driver_bugs;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod dynamic;
+mod each_pixel;
 mod early_stages;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod encoded_ahead;
@@ -199,6 +200,8 @@ mod lock_spread;
 mod locks;
 mod loop_regions;
 mod loops;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod lost_clears;
 mod lost_progress;
 mod lost_writes;
 mod lowered;
@@ -362,6 +365,7 @@ mod state_ids;
 mod stencil_export;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod stencil_over_freed;
+mod stencil_values;
 mod storage_alias;
 mod storage_element;
 mod storage_levels;
